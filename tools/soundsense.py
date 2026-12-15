@@ -127,6 +127,11 @@ def snapshot(web, now=None, phase=None):
             "last_audio_sec": round(age, 2) if age is not None else None,
             "calibrated": calib,
             "peak_pct": peak,
+            # 모델이 안 올라왔으면 울음 판별이 규칙만으로 돕니다. 그 상태는
+            # 겉보기에 멀쩡해서, 내보내지 않으면 받는 쪽도 배포 확인도
+            # 못 잡습니다. "mediapipe", "tflite", 또는 null.
+            "model": web.get("model"),
+            "model_err": web.get("model_err"),
         },
     }
 

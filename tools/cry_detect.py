@@ -103,9 +103,14 @@ class _Yamnet:
     """2단계(선택). 있으면 쓰고 없으면 조용히 빠집니다. 직접 학습하지 않습니다."""
 
     def __init__(self, path):
-        self.ready, self.kind = False, None
-        if not path or not os.path.exists(path):
+        self.ready, self.kind, self.err = False, None, None
+        if not path:
+            self.err = "모델 경로가 없습니다"
             return
+        if not os.path.exists(path):
+            self.err = f"{path} 가 없습니다"
+            return
+        mp_err = None
         try:
             if path.endswith(".tflite"):
                 # mediapipe 가 있으면 그쪽이 제일 쉽습니다. TensorFlow 가 필요 없습니다.
@@ -120,8 +125,12 @@ class _Yamnet:
                             max_results=521))
                     self.kind, self.ready = "mediapipe", True
                     return
-                except ImportError:
-                    pass
+                except ImportError as e:
+                    # 여기를 그냥 pass 로 넘기고 있었습니다. 그러면 뒤에서
+                    # tensorflow 가 없다는 말만 찍혀서, **진짜 원인이 묻힙니다.**
+                    # slim 이미지에 libGL.so.1 이 없어 모델이 안 올라왔는데
+                    # 로그에는 tensorflow 탓만 나왔습니다 (맥 세션 실측).
+                    mp_err = e
                 try:
                     from tflite_runtime.interpreter import Interpreter
                 except ImportError:
@@ -136,8 +145,19 @@ class _Yamnet:
                 self.model = tf.saved_model.load(path)
                 self.kind = "saved_model"
             self.ready = True
-        except (ImportError, OSError, ValueError) as e:
-            print(f"[YAMNet 건너뜀] {type(e).__name__}: {e}")
+        except Exception as e:
+            # 선택 부품이라 죽지는 않습니다. 다만 **조용히 빠지면 안 됩니다** —
+            # 규칙만 남으면 웃음소리를 못 거릅니다 (실측: 웃음 40개 중 40개를
+            # 울음이라고 했습니다).
+            if mp_err is not None:
+                self.err = f"mediapipe: {type(mp_err).__name__}: {mp_err}"
+                print(f"[YAMNet 건너뜀] {self.err}")
+                print(f"[YAMNet 건너뜀] 그 다음 {type(e).__name__}: {e}")
+            else:
+                self.err = f"{type(e).__name__}: {e}"
+                print(f"[YAMNet 건너뜀] {self.err}")
+            print("   ⚠️ 규칙만으로는 웃음소리를 울음으로 봅니다. "
+                  "모델 없이 운영하지 마세요")
 
     def score(self, wav, sr=16000):
         """-1~1 로 정규화한 조각 하나 → 울음 확률.

@@ -1231,14 +1231,21 @@ def run_live(args, offsets):
     #  그래서 아래 recvfrom 에서 ConnectionResetError 를 그냥 넘깁니다.)
 
     detector = None
+    model_kind, model_err = None, None
     if HAVE_CRY and not args.all:
         try:
             detector = CryDetector(SAMPLE_RATE, model=args.model)
+            yam = getattr(detector, "yam", None)
+            model_kind = getattr(yam, "kind", None) if yam else None
+            model_err = getattr(yam, "err", None) if yam else None
             if not args.model:
                 print("[울음 판별] ⚠ YAMNet 없이 규칙 기반만 — "
                       "웃음소리를 울음과 구분하지 못합니다. --model 로 주세요")
+            elif model_kind:
+                print(f"[울음 판별] YAMNet 켜짐 ({model_kind})")
         except Exception as e:                      # 생성자 모양이 다를 수 있습니다
             print(f"[울음 판별] CryDetector 를 못 만들었습니다 ({e}) — 전부 계산합니다")
+            model_err = f"{type(e).__name__}: {e}"
     elif not HAVE_CRY:
         print("[울음 판별] cry_detect.py 가 없어 모든 버스트의 각도를 계산합니다")
 
@@ -1262,7 +1269,10 @@ def run_live(args, offsets):
            "wave": [], "peak": 0.0, "clip": 0.0, "gain": None, "beacon": 0.0,
            "ag": None,
            # SoundSense 가 내보낼 때 쓰는 값
-           "event": None, "calib_ok": bool(offsets) and bool(load_signs())}
+           "event": None, "calib_ok": bool(offsets) and bool(load_signs()),
+           # 모델이 안 올라왔는데 /api/cry 가 멀쩡해 보이면 배포 확인이 못
+           # 잡습니다. 규칙만 남으면 웃음소리를 울음으로 보니까요.
+           "model": model_kind, "model_err": model_err}
     web["live_on"] = live
 
     # ── SoundSense: 울음 정보 내보내기 (WebSocket) ──

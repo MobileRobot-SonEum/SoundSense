@@ -123,7 +123,9 @@ WebSocket 메시지와 `GET /api/cry` 응답이 같은 모양입니다.
     "ok":              true,
     "last_audio_sec":  0.1,
     "calibrated":      true,
-    "peak_pct":        18.31
+    "peak_pct":        18.31,
+    "model":           "mediapipe",
+    "model_err":       null
   }
 }
 ```
@@ -172,8 +174,12 @@ WebSocket 메시지와 `GET /api/cry` 응답이 같은 모양입니다.
 | `last_audio_sec` | float | 마지막으로 소리가 들어온 지 몇 초 지났는지. 2초를 넘으면 끊긴 것 |
 | `calibrated` | bool | 방향 보정이 끝났는지. `false` 면 `theta` 를 믿지 마십시오 |
 | `peak_pct` | float | 최근 음량 백분율. 0 에 가까우면 마이크가 안 잡히는 것 |
+| `model` | string | 울음 판별 모델. `mediapipe`, `tflite`, 또는 `null` |
+| `model_err` | string | 모델이 안 올라온 이유. 정상이면 `null` |
 
 `sensor.ok` 가 `false` 면 `cry` 안의 값은 전부 믿을 수 없습니다. **먼저 이것을 보십시오.**
+
+`model` 이 `null` 이면 울음 판별이 규칙만으로 돌고 있습니다. **웃음소리를 울음으로 봅니다**(실측: 웃음 40개 중 40개). 겉보기에는 멀쩡해서 이 필드가 없으면 알아챌 수 없습니다. 배포 확인에 넣으십시오.
 
 ## 5. GET /api/cry
 
