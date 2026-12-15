@@ -28,6 +28,10 @@ import time
 
 SCHEMA = "kinder.cry.v2"
 SERVER = "SoundSense"
+# 울음이라고 본 뒤 이만큼은 crying 을 true 로 둡니다. 창 하나의 is_cry 는
+# 몇십 ms 만 서 있어서, 주기적으로 물어보는 쪽이 통째로 놓칩니다.
+# 판별을 멈추는 게 아니라 **내보내는 값만** 붙잡는 것입니다.
+CRY_HOLD_SEC = 3.0
 DEFAULT_PORT = 8081
 PING_SEC = 15.0
 
@@ -77,6 +81,11 @@ def snapshot(web, now=None, phase=None):
     now = now or time.time()
     live = web.get("live") or {}
     ev = web.get("event")
+    # 울고 있나 — 마지막으로 울음이라고 본 시각에서 CRY_HOLD_SEC 안인지.
+    # 창 하나의 is_cry 를 그대로 쓰면 몇십 ms 만 true 라서 주기적으로 물어보는
+    # 쪽이 통째로 놓칩니다. 판별 자체는 계속 돕니다 — 내보내는 값만 붙잡습니다.
+    cry_last = web.get("cry_last") or 0.0
+    crying = bool(cry_last and (now - cry_last) < CRY_HOLD_SEC)
 
     cry = None
     if ev:
@@ -116,7 +125,7 @@ def snapshot(web, now=None, phase=None):
         "schema": SCHEMA,
         "server": "SoundSense",
         "now": round(now, 3),
-        "crying": bool(live.get("is_cry")),
+        "crying": crying,
         "cry": cry,
         "sensor": {
             # ok 는 **소리가 들어오고 있나** 만 봅니다. 보정을 여기 묶었더니

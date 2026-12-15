@@ -1272,7 +1272,8 @@ def run_live(args, offsets):
            "event": None, "calib_ok": bool(offsets) and bool(load_signs()),
            # 모델이 안 올라왔는데 /api/cry 가 멀쩡해 보이면 배포 확인이 못
            # 잡습니다. 규칙만 남으면 웃음소리를 울음으로 보니까요.
-           "model": model_kind, "model_err": model_err}
+           "model": model_kind, "model_err": model_err,
+           "cry_last": 0.0}
     web["live_on"] = live
 
     # ── SoundSense: 울음 정보 내보내기 (WebSocket) ──
@@ -1280,12 +1281,14 @@ def run_live(args, offsets):
     # WebSocket 을 못 해서입니다. 안 띄우면 publish 는 빈 함수가 됩니다.
     publish = lambda *_a, **_k: None                       # noqa: E731
     soundsense_snapshot = lambda _w, phase=None: None      # noqa: E731
+    SS_HOLD = 3.0          # soundsense.CRY_HOLD_SEC 와 같아야 합니다
     if args.ws:
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             import soundsense
             publish = soundsense.start(args.ws, web)
             soundsense_snapshot = soundsense.snapshot
+            SS_HOLD = soundsense.CRY_HOLD_SEC
         except Exception as e:
             print(f"[SoundSense] 못 띄웠습니다 ({e}) — 측정은 계속합니다")
 
@@ -1368,6 +1371,19 @@ def run_live(args, offsets):
                 last_beacon = time.time()
                 send_beacon(sock, beacons, args.port)
                 web["beacon"] = last_beacon
+
+            # 울음이 끊겼으면 한 번 알립니다. 창 하나가 false 가 되는 순간이
+            # 아니라 **붙잡는 시간이 지났을 때** 보냅니다. 창 단위로 보내면
+            # 울음 하나에 end 가 여러 번 나갑니다.
+            ev = web.get("event")
+            if (ev and ev.get("phase") != "end"
+                    and web.get("cry_last")
+                    and time.time() - web["cry_last"] >= SS_HOLD):
+                ev["updated"] = time.time()
+                ev["phase"] = "end"
+                publish(soundsense_snapshot(web, phase="end"))
+                print(f"\n[울음 끝] {ev.get('event_id')} "
+                      f"({ev['updated'] - ev.get('started', ev['updated']):.1f}초)")
             # 자동 조절 상태는 시간이 흐르면 바뀝니다(조용한 시간, 남은 대기).
             # 패킷마다 만들면 초당 375번이라 낭비라서 0.25초마다만 갱신합니다.
             if time.time() - last_ag > 0.25:
@@ -1538,13 +1554,14 @@ def run_live(args, offsets):
                                         now_cry = bool(r.get("is_cry"))
                                         if now_cry and not was_cry:
                                             hit = True
-                                        elif was_cry and not now_cry and web["event"]:
-                                            # 울음이 끊겼습니다. 받는 쪽이 알림을
-                                            # 언제 내릴지 알아야 해서 한 번 알립니다.
-                                            web["event"]["updated"] = time.time()
-                                            web["event"]["phase"] = "end"
-                                            publish(soundsense_snapshot(web, phase="end"))
                                         was_cry = now_cry
+                                        # 울고 있다고 **본 마지막 시각**. crying
+                                        # 은 이걸로 냅니다. 창 하나하나의 is_cry
+                                        # 를 그대로 내보내면 몇십 ms 만 true 라서,
+                                        # 0.3초마다 물어보는 쪽은 통째로 놓칩니다
+                                        # (맥 세션 실측: 5초 울음에 true 0회).
+                                        if now_cry:
+                                            web["cry_last"] = time.time()
                                         # 판정 전용 화면(/cry)이 보는 값
                                         web["live"] = {
                                             "score": round(float(r.get("score", 0)), 3),
