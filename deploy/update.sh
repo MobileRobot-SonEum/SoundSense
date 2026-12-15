@@ -130,8 +130,44 @@ start() {
 
 # ── 실패 기록 ──
 # 같은 커밋으로 1분마다 영원히 재시도하지 않게 적어 둡니다.
+#
+# 두 가지를 구분합니다.
+#   코드가 깨짐 (import 실패)  — 다시 해도 같습니다. 바로 기록합니다.
+#   설치 실패 (pip)            — 망이 잠깐 끊긴 것일 수 있습니다. 몇 번 더
+#                               해 보고 그래도 안 되면 기록합니다.
+# 구분하지 않으면 망이 1초 끊긴 탓에 멀쩡한 커밋이 영구 실패로 남습니다.
+RETRY_MAX="${RETRY_MAX:-3}"
+TRYFILE=".deploy-attempts"
+
 failed_before() { [ -f "$FAILFILE" ] && grep -qx "$1" "$FAILFILE"; }
-mark_failed()   { echo "$1" >> "$FAILFILE"; }
+mark_failed()   { echo "$1" >> "$FAILFILE"; rm -f "$TRYFILE"; }
+
+attempts() {    # $1 = sha → 지금까지 시도 횟수
+  [ -f "$TRYFILE" ] || { echo 0; return; }
+  local n
+  n=$(awk -v s="$1" '$1==s {print $2}' "$TRYFILE" | tail -1)
+  [ -n "$n" ] && echo "$n" || echo 0
+}
+
+bump_attempt() {    # $1 = sha → 횟수를 올리고 새 값을 냅니다
+  local n
+  n=$(( $(attempts "$1") + 1 ))
+  # 커밋이 바뀌면 옛 기록은 쓸모없으니 파일을 통째로 새로 씁니다
+  printf '%s %s\n' "$1" "$n" > "$TRYFILE"
+  echo "$n"
+}
+
+# 설치가 실패했을 때 — 몇 번째인지 보고 기록할지 정합니다
+soft_fail() {   # $1 = sha, $2 = 무엇이 실패했나
+  local n
+  n=$(bump_attempt "$1")
+  if [ "$n" -ge "$RETRY_MAX" ]; then
+    say "$2 가 $n 번 실패했습니다. 이 커밋은 더 시도하지 않습니다"
+    mark_failed "$1"
+  else
+    say "$2 실패 ($n/$RETRY_MAX) — 망 문제일 수 있어 다음 번에 다시 해 봅니다"
+  fi
+}
 
 if [ "${1:-}" = "--forget" ]; then
   rm -f "$FAILFILE"; say "실패 기록을 지웠습니다"; exit 0
@@ -196,36 +232,44 @@ if [ "$BEFORE" = "$AFTER" ]; then
 fi
 
 # ── 검사 ──  실패하면 받기 전으로 되돌립니다
-revert() {
+# 받기 전으로 되돌립니다. hard=1 이면 '코드가 깨졌다'로 바로 기록하고,
+# hard=0 이면 설치 실패로 보고 몇 번 더 시도하게 둡니다.
+revert() {      # $1 = hard(1) 인지, $2 = 무엇이 실패했나
   say "$BEFORE 로 되돌립니다"
   git reset --hard --quiet "$BEFORE"
-  mark_failed "$AFTER"
-  say "$AFTER 를 실패로 적었습니다. 고친 커밋이 올라오면 다시 시도합니다"
+  if [ "$1" = "1" ]; then
+    mark_failed "$AFTER"
+    say "$AFTER 를 실패로 적었습니다. 고친 커밋이 올라오면 다시 시도합니다"
+  else
+    soft_fail "$AFTER" "$2"
+  fi
 }
 
 if [ "$REQ_BEFORE" != "$REQ_AFTER" ]; then
   # 설치는 git 으로 안 되돌아갑니다. 새 venv 에서 확인한 뒤 바꿉니다.
   say "requirements.txt 가 바뀌어 새 venv 에서 확인합니다"
-  if ! make_venv "$VENV.new"; then revert; exit 1; fi
+  if ! make_venv "$VENV.new"; then revert 0 "venv 생성"; exit 1; fi
   NEWPY=$(venv_python "$VENV.new")
   if ! "$NEWPY" -m pip install -q -r requirements.txt; then
-    say "설치 실패"; rm -rf "$VENV.new"; revert; exit 1
+    rm -rf "$VENV.new"; revert 0 "패키지 설치"; exit 1
   fi
   if ! import_ok "$NEWPY"; then
     say "새 venv 에서 import 되지 않습니다"; tail -n 15 "$LOGDIR/update.log"
-    rm -rf "$VENV.new"; revert; exit 1
+    rm -rf "$VENV.new"; revert 1; exit 1
   fi
   say "확인됐습니다. venv 를 바꿉니다"
   rm -rf "$VENV.old" && mv "$VENV" "$VENV.old" 2>/dev/null
-  mv "$VENV.new" "$VENV" || { say "venv 교체 실패"; revert; exit 1; }
+  mv "$VENV.new" "$VENV" || { revert 0 "venv 교체"; exit 1; }
   rm -rf "$VENV.old"
 else
-  venv_python "$VENV" >/dev/null 2>&1 || make_venv "$VENV" || { revert; exit 1; }
+  venv_python "$VENV" >/dev/null 2>&1 || make_venv "$VENV" \
+    || { revert 0 "venv 생성"; exit 1; }
   if ! import_ok "$(pick_python)"; then
     say "받은 코드가 import 되지 않습니다"; tail -n 15 "$LOGDIR/update.log"
-    revert; exit 1
+    revert 1; exit 1
   fi
 fi
+rm -f "$TRYFILE"        # 여기까지 왔으면 성공. 시도 기록은 지웁니다
 
 stop
 start
