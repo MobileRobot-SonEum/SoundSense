@@ -114,19 +114,28 @@ http_ok() {
 }
 
 health_ok() {
-  local i=0
-  while [ "$i" -lt "$HEALTH_SEC" ]; do
+  # 반복 횟수가 아니라 **벽시계**로 셉니다. curl 왕복이 1초 가까이 걸릴 때가
+  # 있어서, 횟수로 세면 실제로 흐른 시간과 어긋납니다.
+  local t0 http_seen=0
+  t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt "$HEALTH_SEC" ]; do
     if http_ok; then
-      if [ -n "$WS_PORT" ] && [ "$WS_PORT" != "0" ] && ! port_open "$WS_PORT"; then
-        say "웹은 떴는데 WebSocket $WS_PORT 가 안 열렸습니다"
-        return 1
+      http_seen=1
+      if [ -z "$WS_PORT" ] || [ "$WS_PORT" = "0" ] || port_open "$WS_PORT"; then
+        say "응답 확인 ($(( $(date +%s) - t0 ))초)"
+        return 0
       fi
-      say "응답 확인 ($((i + 1))초)"
-      return 0
+      # 웹은 떴는데 WebSocket 이 아직입니다. **기다립니다.**
+      # 바로 실패로 보면, 둘을 여는 순서나 간격이 바뀔 때 멀쩡한 버전이
+      # 되돌려집니다 (맥 세션 실측: 5초 늦게 여는 정상판이 복귀당함).
     fi
-    sleep 1; i=$((i + 1))
+    sleep 1
   done
-  say "${HEALTH_SEC}초 동안 http://127.0.0.1:$WEB_PORT/api/cry 가 응답하지 않습니다"
+  if [ "$http_seen" = "1" ]; then
+    say "웹은 떴는데 WebSocket $WS_PORT 가 ${HEALTH_SEC}초 동안 안 열렸습니다"
+  else
+    say "${HEALTH_SEC}초 동안 http://127.0.0.1:$WEB_PORT/api/cry 가 응답하지 않습니다"
+  fi
   return 1
 }
 
