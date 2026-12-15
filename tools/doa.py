@@ -1626,10 +1626,19 @@ def run_live(args, offsets):
                                     t_now = time.time()
                                     lv = web.get("live") or {}
                                     mp = web.get("map") or {}
+                                    # 아직 안 끝난 울음이 있으면 **그걸 갱신**합니다.
+                                    # 새로 만들면 한 번 우는 동안 event_id 가 여러
+                                    # 개로 쪼개져서, 받는 쪽이 알림을 여러 번 띄웁니다
+                                    # (맥 세션 실측: 5초 울음이 39.6도와 39.9도
+                                    #  두 건으로 나뉨). 이어지는 동안은 track 입니다.
+                                    prev = web.get("event")
+                                    cont = bool(prev and prev.get("phase") != "end")
+                                    ph = "track" if cont else "final"
                                     web["event"] = {
-                                        "event_id": f"cry_{int(t_now)}_{nid}",
-                                        "phase": "final",
-                                        "started": t_now,
+                                        "event_id": (prev["event_id"] if cont
+                                                     else f"cry_{int(t_now)}_{nid}"),
+                                        "phase": ph,
+                                        "started": prev["started"] if cont else t_now,
                                         "updated": t_now,
                                         "score": lv.get("score"),
                                         "yamnet": lv.get("yam"),
@@ -1638,7 +1647,7 @@ def run_live(args, offsets):
                                         "width_deg": mp.get("width"),
                                         "impossible": bool(imp),
                                     }
-                                    publish(soundsense_snapshot(web, phase="final"))
+                                    publish(soundsense_snapshot(web, phase=ph))
                                 ring.clear()
                                 ring_n = 0
                                 if detector is not None:
