@@ -1328,9 +1328,17 @@ def run_live(args, offsets):
         print(f"\n*** 방향 보정 모드 — 단계마다 {args.calib_n}번씩 소리를 내세요 ***")
         print(f"*** {ORIENT_STEP[0][1]} ***")
 
-    beacons = bcast_addrs()
-    print(f"[알림] 서버 위치를 {BEACON_SEC:.0f}초마다 알립니다 → "
-          f"{', '.join(beacons)}:{NODE_CMD_PORT}  (노드가 IP 를 스스로 찾습니다)")
+    # 컨테이너 안에서는 브로드캐스트가 NAT 밖으로 못 나갑니다. 그런데도
+    # "노드가 IP 를 스스로 찾습니다" 라고 찍으면 사실과 다릅니다. 끌 수 있게
+    # 해 두고, 그때는 노드에 SERVER 로 주소를 넣어야 한다고 알려 줍니다.
+    if args.no_beacon:
+        beacons = []
+        print("[알림] 서버 위치 알림을 끕니다 (--no-beacon). "
+              "노드에 \"SERVER <이 서버 주소>\" 를 넣어 두세요")
+    else:
+        beacons = bcast_addrs()
+        print(f"[알림] 서버 위치를 {BEACON_SEC:.0f}초마다 알립니다 → "
+              f"{', '.join(beacons)}:{NODE_CMD_PORT}  (노드가 IP 를 스스로 찾습니다)")
     last_beacon, last_scan, last_ag = 0.0, time.time(), 0.0
 
     try:
@@ -1358,7 +1366,7 @@ def run_live(args, offsets):
             # 노트북이 다른 망으로 옮겨가면 뿌릴 주소도 달라집니다
             # (교실 Wi-Fi ↔ 아이폰 핫스팟). 돌리는 중에 바뀌어도 따라가도록
             # 주기적으로 다시 훑습니다 — 재시작할 필요가 없게.
-            if time.time() - last_scan > BEACON_RESCAN_SEC:
+            if not args.no_beacon and time.time() - last_scan > BEACON_RESCAN_SEC:
                 last_scan = time.time()
                 now_b = bcast_addrs()
                 if now_b != beacons:
@@ -1739,6 +1747,10 @@ def main():
     ap.add_argument("--port", type=int, default=5005)
     ap.add_argument("--max-burst", type=float, default=4.0, metavar="SEC",
                     help="버스트가 이보다 길어지면 끊어서 분석합니다")
+    ap.add_argument("--no-beacon", action="store_true",
+                    help="서버 위치 브로드캐스트를 끕니다. 컨테이너 안에서는 "
+                         "밖으로 못 나가니 꺼 두고, 노드에 SERVER 로 주소를 "
+                         "넣으세요")
     ap.add_argument("--ws", type=int, metavar="PORT", nargs="?", const=8081,
                     help="SoundSense WebSocket 을 이 포트로 띄웁니다 (기본 8081). "
                          "temi 앱이 ws://<노트북>:8081/ws/cry 로 붙습니다")
