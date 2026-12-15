@@ -752,8 +752,25 @@ class Burst:
 
 
 def send_cmd(sock, addrs, cmd):
-    for ip in sorted(addrs):
-        sock.sendto(cmd.encode(), (ip, NODE_CMD_PORT))
+    """노드에 명령을 보냅니다. **소리가 온 그 주소로 그대로** 답합니다.
+
+    addrs 는 {노드번호: (ip, port)} 입니다. 세 번 바뀌었습니다.
+
+    1. (ip, 5006) 고정 — 같은 랜에서만 맞습니다. 노드가 5006 에 바인딩한
+       소켓으로 소리도 보내서 출발지 포트가 5006 이거든요. NAT 을 건너면
+       매핑된 포트가 5006 이 아니라 아무 데도 안 갑니다.
+    2. 출발지 (ip, port) 를 집합으로 — NAT 은 넘었는데, 같은 NAT 뒤에 노드가
+       두 대면 IP 가 같아서 한 대로 합쳐집니다.
+    3. 지금 — 노드 번호로 키를 잡습니다. 같은 공유기 뒤에 여러 대가 있어도
+       각자에게 갑니다.
+
+    주의: 전송이 멈춘 동안(OFF)에는 NAT 매핑이 만료돼 명령이 안 닿을 수
+    있습니다. 노드 쪽에서 15~20초마다 작은 패킷을 보내 줘야 합니다.
+    """
+    for nid in sorted(addrs):
+        a = addrs[nid]
+        ip, port = a if isinstance(a, tuple) else (a, NODE_CMD_PORT)
+        sock.sendto(cmd.encode(), (ip, port))
     print(f"\n[명령] {cmd} → 노드 {len(addrs)}대")
 
 
@@ -789,6 +806,7 @@ AG_HOLD_DOWN = 15.0       # 키운 뒤 (키우는 쪽이 위험해서 더 깁니
 AG_BUDGET = 3             # 이 시간 안에 바꿀 수 있는 횟수
 AG_BUDGET_SEC = 60.0      # 그 시간창 (초)
 AG_BUSY_HOLD = 2.0        # 울음을 분석한 뒤 이만큼은 안 건드립니다 (초)
+AG_CONFIRM_SEC = 5.0      # 보낸 값을 노드가 이 안에 확인하면 정상, 넘으면 샌 것
 
 
 class AutoGain:
@@ -815,6 +833,8 @@ class AutoGain:
         self.log = []                 # [(시각, 값, 이유)] 최근 것부터
         self._seen = 0                # 노드가 헤더로 알려 준 값 (0 = 옛 펌웨어)
         self._seen_t = 0.0
+        self.pending = None           # 보냈는데 노드가 아직 확인 안 한 값
+        self.pending_t = 0.0
 
     def enable(self, on, now=None):
         now = now or time.time()
@@ -835,6 +855,7 @@ class AutoGain:
     def _set(self, n, why, now, budget=True):
         self.shift = n
         self.why = why
+        self.pending, self.pending_t = n, now
         self.send(n)
         if budget:        # 켤 때 맞추는 시작값은 보정이 아니라 초기화입니다
             self.changed.append(now)
@@ -933,6 +954,22 @@ class AutoGain:
         if node_shift != self._seen:
             self._seen, self._seen_t = node_shift, now
             return
+
+        # 보낸 명령이 아직 확인 안 됐으면, 노드가 말하는 옛 값을 믿지 않습니다.
+        # 노드가 새 값을 적용해 보고하기까지 몇 초 걸립니다(패킷이 쌓여 있고
+        # 노드 쪽 명령 처리도 한 박자 늦습니다). 그 틈에 옛 값을 따라가면
+        # 노트북이 자기 명령을 스스로 취소해서 13-12-13 으로 왔다갔다 합니다.
+        # 실제로 그렇게 세 번 되돌렸습니다.
+        if self.pending is not None:
+            if node_shift == self.pending:
+                self.pending = None                 # 노드가 확인했습니다
+            elif now - self.pending_t < AG_CONFIRM_SEC:
+                return                              # 아직 가는 중
+            else:
+                print(f"\n[증폭] GAIN {self.pending} 이 전달되지 않은 것 같습니다 "
+                      f"({AG_CONFIRM_SEC:.0f}초 무응답) — 노드 값을 따릅니다")
+                self.pending = None
+
         if (node_shift != self.shift and now - self._seen_t > 0.5
                 and now >= self.hold):
             print(f"\n[증폭] 노드가 {node_shift} 로 돌고 있습니다 "
@@ -948,6 +985,7 @@ class AutoGain:
             "on": self.on,
             "shift": self.shift,
             "node_shift": self._seen,
+            "pending": self.pending,
             "lo": self.lo, "hi": self.hi,
             "zone": self.zone,
             "clips": len([t for t in self.clips if now - t <= AG_CLIP_WIN]),
@@ -966,24 +1004,77 @@ class AutoGain:
         }
 
 
-def bcast_addrs():
-    """이 노트북이 붙어 있는 망의 브로드캐스트 주소들.
-
-    넷마스크를 알 길이 없어서 /24 로 봅니다 (192.168.x.y → 192.168.x.255).
-    교실 공유기도 핫스팟도 /24 라 이걸로 충분합니다. 169.254 (링크 로컬,
-    랜선 안 꽂힌 어댑터)는 거기 노드가 있을 리 없으니 뺍니다.
-    """
-    out = set()
+def local_ips():
+    """이 노트북의 IPv4 주소들. 169.254(링크 로컬)와 127 은 뺍니다."""
+    out = []
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None,
                                        socket.AF_INET):
             ip = info[4][0]
-            if ip.startswith(("127.", "169.254.")):
-                continue
-            out.add(ip.rsplit(".", 1)[0] + ".255")
+            if not ip.startswith(("127.", "169.254.")) and ip not in out:
+                out.append(ip)
     except OSError:
         pass
-    out.add("255.255.255.255")        # 위가 다 실패했을 때의 보루
+    return out
+
+
+_PREFIX_CACHE = (None, {})
+
+
+def prefix_map(ips):
+    """IPv4 주소 → 프리픽스 길이.
+
+    **/24 로 가정하면 안 됩니다.** 아이폰 핫스팟은 /28 이라 직접 브로드캐스트가
+    x.x.x.255 가 아니라 x.x.x.15 입니다. .255 로 보내면 서브넷 밖이라 게이트웨이로
+    가서 버려집니다 (Firmware 세션이 Get-NetIPAddress 로 확인해 줬습니다).
+
+    윈도우에서 넷마스크를 파이썬 표준 라이브러리로 얻을 방법이 없어서
+    PowerShell 을 한 번 부릅니다. 주소 목록이 그대로면 캐시를 씁니다.
+    """
+    global _PREFIX_CACHE
+    key = tuple(sorted(ips))
+    if _PREFIX_CACHE[0] == key:
+        return _PREFIX_CACHE[1]
+    out = {}
+    try:
+        import subprocess
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-NetIPAddress -AddressFamily IPv4 | "
+             'ForEach-Object { "$($_.IPAddress) $($_.PrefixLength)" }'],
+            capture_output=True, text=True, timeout=8)
+        for line in p.stdout.splitlines():
+            part = line.split()
+            if len(part) == 2 and part[1].isdigit():
+                out[part[0]] = int(part[1])
+    except Exception as e:
+        print(f"\n[알림] 넷마스크를 못 읽었습니다 ({type(e).__name__}) — "
+              "전체 브로드캐스트만 씁니다")
+    _PREFIX_CACHE = (key, out)
+    return out
+
+
+def bcast_addrs():
+    """이 노트북이 붙어 있는 망의 브로드캐스트 주소들.
+
+    프리픽스를 모르는 주소는 **직접 브로드캐스트를 만들지 않습니다.** 틀린
+    주소로 보내 봐야 버려지고, 운 나쁘면 엉뚱한 망으로 나갑니다. 그런 경우엔
+    255.255.255.255 하나로 갑니다.
+    """
+    ips = local_ips()
+    pref = prefix_map(ips)
+    out = set()
+    for ip in ips:
+        n = pref.get(ip)
+        if n is None or not (8 <= n <= 30):
+            continue
+        try:
+            v = struct.unpack("!I", socket.inet_aton(ip))[0]
+        except OSError:
+            continue
+        mask = (0xFFFFFFFF << (32 - n)) & 0xFFFFFFFF
+        out.add(socket.inet_ntoa(struct.pack("!I", v | (~mask & 0xFFFFFFFF))))
+    out.add("255.255.255.255")        # 직접 브로드캐스트가 막힐 때의 보루
     return sorted(out)
 
 
@@ -993,6 +1084,14 @@ def send_beacon(sock, targets, port):
     노드가 받으면 **보낸 쪽 IP** 를 서버 주소로 씁니다. 그래서 노트북 IP 가
     바뀌어도, 공유기가 바뀌어도, 사람이 시리얼에 아무것도 안 쳐도 따라옵니다.
     노드는 이미 5006 에서 명령을 듣고 있어서 포트를 새로 열 필요가 없습니다.
+
+    ⚠️ 인증이 없습니다. UDP 출발지 IP 는 **위조할 수 있고**, 같은 망의 누구든
+    KASRV 를 뿌려서 노드가 소리를 자기 쪽으로 보내게 할 수 있습니다. 전에
+    여기 '위조할 수 없다'고 적어 뒀는데 사실이 아니었습니다.
+
+    지금은 조별 과제 수준이라 그대로 둡니다. 실제로 쓰려면 노드와 나눠 가진
+    키로 서명해야 하고, 공인 서버를 쓸 때는 노드에서 KASRV 를 아예 무시하고
+    SERVER 로 넣은 주소만 쓰게 해야 합니다 (브로드캐스트는 인터넷을 못 건넙니다).
     """
     msg = f"KASRV {port}".encode()
     for ip in targets:
@@ -1003,13 +1102,47 @@ def send_beacon(sock, targets, port):
 
 
 def read_key():
-    """Windows 에서 키 하나 읽기. 없으면 None."""
+    """눌린 키 하나를 가져옵니다. 없으면 None. 막히지 않습니다.
+
+    윈도우는 msvcrt, 맥과 리눅스는 select 로 봅니다. 예전에는 msvcrt 뿐이라
+    맥에서 s/a/q 가 통째로 안 먹었습니다. 화면으로도 같은 일을 할 수 있지만,
+    터미널만 보고 있을 때 키가 안 되면 멈춘 줄 압니다.
+
+    터미널이 아닐 때(nohup, launchd, 파이프)는 그냥 None 을 냅니다.
+    """
     try:
         import msvcrt
         if msvcrt.kbhit():
             return msvcrt.getch().decode(errors="ignore").lower()
+        return None
     except ImportError:
         pass
+
+    # 맥과 리눅스 — 한 글자씩 받게 터미널을 cbreak 로 바꿨다 되돌립니다
+    try:
+        import select
+        import termios
+        import tty
+    except ImportError:
+        return None
+    if not sys.stdin.isatty():
+        return None
+    fd = sys.stdin.fileno()
+    try:
+        old = termios.tcgetattr(fd)
+    except Exception:
+        return None
+    try:
+        tty.setcbreak(fd)
+        if select.select([sys.stdin], [], [], 0)[0]:
+            return sys.stdin.read(1).lower()
+    except Exception:
+        return None
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except Exception:
+            pass
     return None
 
 
@@ -1080,7 +1213,8 @@ def run_live(args, offsets):
         print("[울음 판별] cry_detect.py 가 없어 모든 버스트의 각도를 계산합니다")
 
     global SIGN_X, SIGN_Y
-    addrs, burst, calib_samples = set(), None, []
+    addrs, burst, calib_samples = {}, None, []      # {노드번호: (ip, port)}
+    _greeted = set()        # STREAM 과 GAIN 을 보낸 노드. 주소만 바뀌면 다시 안 보냅니다
     orient_n, orient_i, orient_hold = [], 0, 0.0
     # 흘려듣기 상태 — 최근 몇 초를 링으로 들고 있다가 울음이 뜨면 바로 씁니다
     live = bool(args.live) and not args.calib and not args.orient
@@ -1219,14 +1353,31 @@ def run_live(args, offsets):
                 # 마지막 바이트는 옛 펌웨어에서 pad(항상 0) 였고, 지금은 노드의
                 # GAIN_SHIFT 입니다. 0 이면 옛 펌웨어라 그냥 무시합니다.
                 if magic == b"KA":
-                    if addr[0] not in addrs:
-                        addrs.add(addr[0])
-                        print(f"\n[새 노드] {nid}번  {addr[0]}")
+                    # 포트까지 들고 있어야 NAT 뒤의 노드에도 명령이 갑니다.
+                    # 랜에서는 어차피 5006 이라 달라지는 게 없습니다.
+                    # 노드 번호로 들고 있습니다. NAT 매핑은 포트가 바뀔 수
+                    # 있으니 올 때마다 최신 주소로 갱신합니다.
+                    if addrs.get(nid) != addr:
+                        first = nid not in addrs
+                        addrs[nid] = addr
+                        if first:
+                            print(f"\n[새 노드] {nid}번  {addr[0]}:{addr[1]}")
+                        else:
+                            print(f"\n[노드 주소 바뀜] {nid}번  {addr[0]}:{addr[1]}")
+                    if addrs.get(nid) == addr and nid not in _greeted:
+                        _greeted.add(nid)
                         if live:
                             # 흘려듣기는 원본이 계속 와야 합니다. AUTO 로 두면
                             # 게이트가 열릴 때만 와서 화면이 멈춘 것처럼 보입니다.
                             send_cmd(sock, addrs, "STREAM")
                             web["mode"] = "STREAM"
+                        # 자동 조절을 켤 때는 노드를 아직 몰라서 "노드 0대" 로
+                        # 샙니다. 노드가 나타난 지금 다시 보냅니다 — 안 그러면
+                        # 5초 뒤 '전달 안 됨' 으로 노드 값에 끌려갑니다.
+                        if autogain.on and autogain.shift is not None:
+                            gain_send(autogain.shift)
+                            autogain.pending = autogain.shift
+                            autogain.pending_t = time.time()
                     web["node"], web["ip"], web["pkt"] = nid, addr[0], web["pkt"] + 1
                     web["last_rx"] = time.time()
                     web["quiet"] = bool(flags & 2)

@@ -1,0 +1,13 @@
+# 줄바꿈 — 맥과 윈도우를 같이 씁니다.
+# 셸 스크립트가 CRLF 로 받아지면 맥에서 "bad interpreter" 로 안 돕니다.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.ino text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.svg text eol=lf
+*.html text eol=lf
+*.pdf binary
+*.tflite binary
+*.wav binary

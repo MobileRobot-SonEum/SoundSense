@@ -27,6 +27,7 @@ import threading
 import time
 
 SCHEMA = "kinder.cry.v2"
+SERVER = "SoundSense"
 DEFAULT_PORT = 8081
 PING_SEC = 15.0
 
@@ -118,7 +119,11 @@ def snapshot(web, now=None, phase=None):
         "crying": bool(live.get("is_cry")),
         "cry": cry,
         "sensor": {
-            "ok": bool(age is not None and age < 2.0 and calib),
+            # ok 는 **소리가 들어오고 있나** 만 봅니다. 보정을 여기 묶었더니
+            # 보정 전에는 울음 감지까지 못 쓰게 돼서 떼어 냈습니다.
+            # 울음 판별은 마이크 하나로 하는 일이라 보정과 아무 상관이 없습니다.
+            # 보정이 거는 것은 방향뿐이고, 그건 calibrated 와 warn 이 말합니다.
+            "ok": bool(age is not None and age < 2.0),
             "last_audio_sec": round(age, 2) if age is not None else None,
             "calibrated": calib,
             "peak_pct": peak,
