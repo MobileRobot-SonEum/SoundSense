@@ -30,3 +30,4 @@ adb_오디오조사_*.txt
 .soundsense.pid
 .deploy-failed
 .deploy-attempts
+.venv.broken/
