@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>마이크 어레이 녹화</title>
+<style>
+:root{color-scheme:light dark;
+ --bg:#f4f5f7; --fg:#1f2024; --mut:#6b6f76; --card:#fff; --line:#e2e4ea; --accent:#1a73e8}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){
+ --bg:#151619; --fg:#e6e8ec; --mut:#9aa0a6; --card:#1e2024; --line:#33363d}}
+*{box-sizing:border-box}
+body{margin:0;padding:22px 16px 60px;background:var(--bg);color:var(--fg);
+ font-family:'Malgun Gothic',system-ui,-apple-system,sans-serif}
+.wrap{max-width:1080px;margin:0 auto}
+h1{font-size:20px;margin:0 0 3px} .sub{color:var(--mut);font-size:13px;margin-bottom:18px}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--card);
+ border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:16px}
+button{font:inherit;border:0;border-radius:9px;padding:11px 20px;cursor:pointer}
+#rec{background:#d93025;color:#fff;font-weight:700;font-size:15px}
+#rec:disabled{background:#9aa0a6;cursor:default}
+select{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--line);
+ background:var(--card);color:var(--fg)}
+input[type=text]{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--line);
+ background:var(--card);color:var(--fg);flex:1;min-width:140px}
+#msg{color:var(--mut);font-size:13px}
+.cols{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.list{flex:0 0 250px;background:var(--card);border:1px solid var(--line);
+ border-radius:12px;padding:8px;max-height:72vh;overflow:auto}
+.item{padding:10px;border-radius:9px;cursor:pointer;font-size:13px;border:1px solid transparent}
+.item:hover{background:var(--bg)} .item.on{border-color:var(--accent);background:var(--bg)}
+.item b{display:block;font-size:13px} .item span{color:var(--mut);font-size:11.5px}
+.main{flex:1;min-width:330px;display:flex;flex-direction:column;gap:14px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.pt{font-size:14px;font-weight:700;margin-bottom:10px}
+.pd{font-size:12px;color:var(--mut);margin-top:9px;line-height:1.65}
+.cards{display:flex;gap:10px;flex-wrap:wrap}
+.card{background:var(--card);border:1px solid var(--line);border-radius:11px;
+ padding:12px 15px;flex:1;min-width:120px}
+.k{font-size:11.5px;color:var(--mut)} .v{font-size:22px;font-weight:700;margin-top:2px}
+.s{font-size:11px;color:var(--mut)}
+.leg{display:inline-flex;align-items:center;gap:3px;margin-left:10px;font-weight:400}
+.sw{width:17px;height:10px;border-radius:2px;display:inline-block}
+.sl{font-size:10.5px;color:var(--mut)}
+.mrow{display:flex;align-items:center;gap:9px;margin:5px 0;font-size:12.5px}
+.mn{width:58px} .mb{flex:1;height:10px;background:var(--line);border-radius:5px;overflow:hidden}
+.mb i{display:block;height:100%;background:var(--accent)}
+.mv{width:62px;text-align:right;color:var(--mut)}
+audio{width:100%;margin-top:4px}
+.warn{background:#fdecea;border:1px solid #f5c6c2;color:#8c1d16;border-radius:9px;
+ padding:11px 13px;font-size:12.5px;line-height:1.6}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]) .warn{
+ background:#3a1f1c;border-color:#5f2b26;color:#f6b3ad}}
+svg{display:block;max-width:100%;height:auto}
+</style></head><body><div class="wrap">
+
+<h1>마이크 어레이 녹화 · 분석</h1>
+<div class="sub">버튼을 누르면 ESP32 가 방향 데이터를 모으고, 끝에 원본 오디오 0.25초를 보냅니다.</div>
+
+<div class="bar">
+  <button id="rec">● 녹화</button>
+  <select id="sec">
+    <option value="5">5초</option><option value="10" selected>10초</option>
+    <option value="20">20초</option><option value="30">30초</option>
+  </select>
+  <input type="text" id="note" placeholder="메모 (예: 손뼉 정면 1m)">
+  <span id="msg">준비 중…</span>
+</div>
+
+<div class="cols">
+  <div class="list" id="list"></div>
+  <div class="main" id="main">
+    <div class="panel"><div class="pd">왼쪽에서 녹화를 고르거나, 위 버튼으로 새로 녹화하세요.</div></div>
+  </div>
+</div>
+</div>
+
+<script>
+const STOPS=[[0,[120,130,150]],[.3,[40,120,200]],[.55,[20,180,160]],[.75,[240,180,40]],[1,[220,50,50]]];
+function qc(q){q=Math.max(0,Math.min(1,q));
+ for(let i=0;i<STOPS.length-1;i++){const[a,ca]=STOPS[i],[b,cb]=STOPS[i+1];
+  if(q>=a&&q<=b){const t=b===a?0:(q-a)/(b-a);
+   return`rgb(${ca.map((v,j)=>Math.round(v+(cb[j]-v)*t)).join(',')})`;}}
+ return'rgb(220,50,50)';}
+const el=(h)=>{const d=document.createElement('div');d.innerHTML=h;return d.firstElementChild;};
+const esc=(s)=>String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+
+function polar(frames,size=380){
+ const cx=size/2,cy=size/2,R=size/2-48,p=[];
+ p.push(`<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">`);
+ p.push(`<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="currentColor" stroke-opacity=".18"/>`);
+ [.25,.5,.75].forEach(f=>p.push(`<circle cx="${cx}" cy="${cy}" r="${R*f}" fill="none" stroke="currentColor" stroke-opacity=".09" stroke-dasharray="3 4"/>`));
+ [[0,'정면 0°'],[90,'+90°'],[180,'±180°'],[270,'-90°']].forEach(([d,t])=>{
+  const a=d*Math.PI/180;
+  p.push(`<line x1="${cx}" y1="${cy}" x2="${cx+Math.sin(a)*R}" y2="${cy-Math.cos(a)*R}" stroke="currentColor" stroke-opacity=".10"/>`);
+  p.push(`<text x="${cx+Math.sin(a)*(R+24)}" y="${cy-Math.cos(a)*(R+24)+4}" font-size="11.5" fill="currentColor" fill-opacity=".55" text-anchor="middle">${t}</text>`);});
+ frames.forEach(f=>{const a=f.deg*Math.PI/180,r=R*Math.max(.06,Math.min(1,f.q));
+  p.push(`<circle cx="${(cx+Math.sin(a)*r).toFixed(1)}" cy="${(cy-Math.cos(a)*r).toFixed(1)}" r="${(3.4+3.4*f.q).toFixed(1)}" fill="${qc(f.q)}" fill-opacity="${(.3+.6*f.q).toFixed(2)}"/>`);});
+ const g=frames.filter(f=>f.q>=.5);
+ if(g.length){let sx=0,sy=0;g.forEach(f=>{sx+=f.q*Math.sin(f.deg*Math.PI/180);sy+=f.q*Math.cos(f.deg*Math.PI/180);});
+  const m=Math.atan2(sx,sy);
+  p.push(`<line x1="${cx}" y1="${cy}" x2="${cx+Math.sin(m)*R}" y2="${cy-Math.cos(m)*R}" stroke="currentColor" stroke-width="2.4"/>`);
+  p.push(`<text x="${cx}" y="${cy-5}" font-size="15" font-weight="700" text-anchor="middle" fill="currentColor">${(m*180/Math.PI).toFixed(0)}°</text>`);}
+ p.push('</svg>');return p.join('');}
+
+function timeline(frames,w=560,h=220){
+ const L=44,T=12,B=24,pw=w-L-14,ph=h-T-B;
+ const tmax=Math.max(...frames.map(f=>f.t),1),p=[];
+ p.push(`<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">`);
+ p.push(`<rect x="${L}" y="${T}" width="${pw}" height="${ph}" fill="none" stroke="currentColor" stroke-opacity=".18"/>`);
+ [-180,-90,0,90,180].forEach(d=>{const y=T+ph*(180-d)/360;
+  p.push(`<line x1="${L}" y1="${y}" x2="${L+pw}" y2="${y}" stroke="currentColor" stroke-opacity="${d===0?.25:.08}"/>`);
+  p.push(`<text x="${L-6}" y="${y+4}" font-size="10.5" fill="currentColor" fill-opacity=".55" text-anchor="end">${d>0?'+':''}${d}°</text>`);});
+ frames.forEach(f=>{const x=L+pw*f.t/tmax,y=T+ph*(180-Math.max(-180,Math.min(180,f.deg)))/360;
+  p.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(2.4+2.8*f.q).toFixed(1)}" fill="${qc(f.q)}" fill-opacity="${(.35+.55*f.q).toFixed(2)}"/>`);});
+ p.push(`<text x="${L+pw/2}" y="${h-5}" font-size="10.5" fill="currentColor" fill-opacity=".55" text-anchor="middle">시간 0 → ${tmax.toFixed(1)}초</text>`);
+ p.push('</svg>');return p.join('');}
+
+function spectrum(freq,spec,w=560,h=230){
+ const L=42,T=12,B=28,pw=w-L-14,ph=h-T-B,p=[];
+ const f0=40,f1=8000,fx=f=>L+pw*Math.log10(Math.max(f0,f)/f0)/Math.log10(f1/f0);
+ const fy=db=>T+ph*(0-Math.max(-110,Math.min(0,db)))/110;
+ p.push(`<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">`);
+ p.push(`<rect x="${fx(300)}" y="${T}" width="${fx(1500)-fx(300)}" height="${ph}" fill="#1a73e8" fill-opacity=".09"/>`);
+ p.push(`<rect x="${L}" y="${T}" width="${pw}" height="${ph}" fill="none" stroke="currentColor" stroke-opacity=".18"/>`);
+ [-100,-80,-60,-40,-20].forEach(d=>{p.push(`<line x1="${L}" y1="${fy(d)}" x2="${L+pw}" y2="${fy(d)}" stroke="currentColor" stroke-opacity=".08"/>`);
+  p.push(`<text x="${L-6}" y="${fy(d)+4}" font-size="10.5" fill="currentColor" fill-opacity=".55" text-anchor="end">${d}</text>`);});
+ [100,300,1000,1500,3000].forEach(f=>p.push(`<text x="${fx(f)}" y="${h-6}" font-size="10.5" fill="currentColor" fill-opacity=".55" text-anchor="middle">${f}</text>`));
+ const col=['#1a73e8','#e8710a','#188038','#9334e6'];
+ spec.forEach((s,c)=>{const pts=[];s.forEach((db,i)=>{const f=freq[i];if(f<f0||f>f1)return;pts.push(`${fx(f).toFixed(1)},${fy(db).toFixed(1)}`);});
+  if(pts.length)p.push(`<polyline points="${pts.join(' ')}" fill="none" stroke="${col[c]}" stroke-width="1.3" stroke-opacity=".85"/>`);});
+ p.push(`<text x="${(fx(300)+fx(1500))/2}" y="${T+13}" font-size="10.5" fill="#1a73e8" text-anchor="middle">방향 계산 구간 300~1500Hz</text>`);
+ p.push('</svg>');return p.join('');}
+
+const MIC=['① 앞왼','② 앞오','③ 뒤왼','④ 뒤오'];
+function render(d){
+ const s=d.summary,W=d.wav;
+ const leg=[0,.2,.4,.6,.8,1].map(q=>`<span class="sw" style="background:${qc(q)}"></span><span class="sl">${q.toFixed(1)}</span>`).join('');
+ let warn='';
+ if(s.psr<4) warn=`<div class="warn"><b>쓸 수 없는 측정입니다.</b> 상관 피크가 잡음에 묻혀 있습니다 (PSR ${s.psr}).
+  소리가 너무 약하거나 300~1500Hz 성분이 없습니다. <b>손뼉을 1m 거리에서</b> 쳐보세요 — 광대역이라 바로 확인됩니다.</div>`;
+ else if(s.sd!==null&&s.sd>25) warn=`<div class="warn">방향이 ±${s.sd}° 로 흔들립니다. 반사음이 많거나 음원이 이동 중입니다.</div>`;
+ const lv=d.liveLevels||[0,0,0,0];
+ const bands=W? Object.entries(W.bands).map(([k,v])=>`<div class="mrow"><span class="mn" style="width:88px">${k}Hz</span>
+   <span class="mb"><i style="width:${Math.max(0,Math.min(100,(v+110)/110*100)).toFixed(0)}%"></i></span>
+   <span class="mv">${v} dB</span></div>`).join(''):'';
+ return `
+ <div class="cards">
+  <div class="card"><div class="k">추정 방향</div><div class="v">${s.deg===null?'—':(s.deg>0?'+':'')+s.deg+'°'}</div><div class="s">신뢰 0.5 이상 가중평균</div></div>
+  <div class="card"><div class="k">흔들림</div><div class="v">${s.sd===null?'—':'±'+s.sd+'°'}</div><div class="s">±20° 아래면 양호</div></div>
+  <div class="card"><div class="k">평균 PSR</div><div class="v">${s.psr}</div><div class="s">5 넘어야 믿을 수 있음</div></div>
+  <div class="card"><div class="k">쓸 만한 창</div><div class="v">${s.good}/${s.total}</div><div class="s">원본 오디오 기준</div></div>
+ </div>
+ ${warn?`<div class="panel">${warn}</div>`:''}
+ ${d.hasAudio?`<div class="panel"><div class="pt">녹음 들어보기 · 내려받기</div>
+   <audio controls src="/wav/${d.id}"></audio>
+   <div class="pd">4채널 48kHz WAV. <a href="/wav/${d.id}" download>파일로 저장</a>
+   — 오디션·Audacity 로 채널별 파형을 볼 수 있습니다.</div></div>`:''}
+ <div class="cols">
+  <div class="panel"><div class="pt">방향 분포 <span class="leg">${leg}</span></div>
+   ${W?polar(W.frames):''}
+   <div class="pd">점 하나가 창 하나입니다. <b>중심에서 멀수록 신뢰도가 높습니다.</b>
+   빨간 점이 한쪽에 뭉치면 제대로 잡은 것이고, 원 안쪽에 흩어져 있으면 잡음입니다.</div></div>
+  <div class="panel" style="flex:1;min-width:300px"><div class="pt">시간에 따른 방위각</div>
+   ${W?timeline(W.frames):''}
+   <div class="pt" style="margin-top:14px">대역별 에너지 (①)</div>${bands}
+   <div class="pd">파란 구간(300~1500Hz)에 에너지가 있어야 방향이 나옵니다.</div></div>
+ </div>
+ <div class="panel"><div class="pt">주파수 분포 — 마이크 4개</div>
+  ${W?spectrum(W.specFreq,W.spec):''}
+  <div class="pd">네 곡선이 거의 겹쳐야 정상입니다. 하나만 동떨어지면 그 마이크 배선을 보세요.</div></div>
+ <div class="panel"><div class="pt">녹화 중 평균 레벨 (ESP32 실시간값)</div>
+  ${lv.map((v,i)=>`<div class="mrow"><span class="mn">${MIC[i]}</span>
+   <span class="mb"><i style="width:${Math.min(100,v/300).toFixed(0)}%"></i></span>
+   <span class="mv">${v}</span></div>`).join('')}
+  <div class="pd">15cm 간격이라 레벨 차이는 원래 거의 없습니다. 방향은 시간차로만 구합니다.</div></div>`;}
+
+let cur=null;
+async function loadList(){
+ const r=await fetch('/api/sessions'),j=await r.json();
+ const L=document.getElementById('list');
+ L.innerHTML=j.length?'':'<div class="pd" style="padding:10px">아직 녹화가 없습니다.</div>';
+ j.forEach(s=>{const d=el(`<div class="item${s.id===cur?' on':''}">
+   <b>${esc(s.note||s.id)}</b>
+   <span>${esc(s.when.slice(5,16))} · ${s.seconds}초 ·
+   ${s.summary.deg===null?'방향 —':(s.summary.deg>0?'+':'')+s.summary.deg+'° ±'+s.summary.sd+'°'}
+   · PSR ${s.summary.psr}</span></div>`);
+  d.onclick=()=>open_(s.id);L.appendChild(d);});}
+
+async function open_(id){
+ cur=id;const r=await fetch('/api/session/'+id);
+ document.getElementById('main').innerHTML=render(await r.json());loadList();}
+
+async function poll(){
+ try{const j=await (await fetch('/api/status')).json();
+  document.getElementById('msg').textContent=(j.port?('포트 '+j.port+' · '):'포트 없음 · ')+j.msg;
+  document.getElementById('rec').disabled=j.busy;}catch(e){}}
+
+document.getElementById('rec').onclick=async()=>{
+ const b=document.getElementById('rec');b.disabled=true;
+ const sec=+document.getElementById('sec').value;
+ const note=document.getElementById('note').value;
+ document.getElementById('msg').textContent='녹화 시작…';
+ try{const r=await fetch('/api/record',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({seconds:sec,note:note})});
+  if(!r.ok){document.getElementById('msg').textContent='실패: '+(await r.text());return;}
+  const d=await r.json();cur=d.id;
+  document.getElementById('main').innerHTML=render(d);await loadList();
+ }finally{b.disabled=false;}};
+
+loadList();poll();setInterval(poll,1200);
+</script></body></html>

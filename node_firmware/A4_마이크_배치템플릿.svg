@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297"
+     font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif">
+  <rect width="210" height="297" fill="#ffffff"/>
+
+  <text x="12" y="14" font-size="6" font-weight="bold" fill="#000">마이크 어레이 배치 템플릿 — 165mm 정사각</text>
+  <text x="12" y="21" font-size="3.4" fill="#444">✛ 네 곳에 마이크 구멍을 맞추세요. MB-102 브레드보드 세 장을 이으면 딱 이 크기입니다.</text>
+
+  <!-- print warning -->
+  <rect x="12" y="26" width="186" height="17" rx="1.5" fill="#fff4e5" stroke="#c77700" stroke-width="0.4"/>
+  <text x="16" y="32.5" font-size="3.6" font-weight="bold" fill="#c77700">반드시 100% 실제 크기로 인쇄하세요</text>
+  <text x="16" y="38" font-size="3.2" fill="#333">인쇄 대화상자에서 「페이지에 맞춤 / Fit to page」를 끄고 「실제 크기 / 100%」로 두세요.</text>
+  <text x="16" y="42" font-size="3.2" fill="#333">축소되어 인쇄되면 간격이 틀어져 방향 계산이 통째로 어긋납니다.</text>
+
+  <!-- scale check ruler -->
+  <text x="12" y="52" font-size="3.4" font-weight="bold" fill="#000">① 인쇄 후 이 선을 자로 재세요 — 정확히 100mm 여야 합니다</text>
+  <line x1="12" y1="59" x2="112" y2="59" stroke="#000" stroke-width="0.5"/>
+  <g stroke="#000" stroke-width="0.3">
+    <line x1="12" y1="55.5" x2="12" y2="62.5"/><line x1="22" y1="57" x2="22" y2="61"/>
+    <line x1="32" y1="57" x2="32" y2="61"/><line x1="42" y1="57" x2="42" y2="61"/>
+    <line x1="52" y1="55.5" x2="52" y2="62.5"/><line x1="62" y1="57" x2="62" y2="61"/>
+    <line x1="72" y1="57" x2="72" y2="61"/><line x1="82" y1="57" x2="82" y2="61"/>
+    <line x1="92" y1="57" x2="92" y2="61"/><line x1="102" y1="57" x2="102" y2="61"/>
+    <line x1="112" y1="55.5" x2="112" y2="62.5"/>
+  </g>
+  <text x="12" y="67" font-size="2.8" fill="#666">0</text>
+  <text x="50.5" y="67" font-size="2.8" fill="#666">50</text>
+  <text x="108" y="67" font-size="2.8" fill="#666">100mm</text>
+  <text x="121" y="61" font-size="3.2" fill="#c77700">← 99mm 나 101mm 면 다시 인쇄하세요</text>
+
+  <!-- orientation note : 방향은 여기서 정하지 않습니다 -->
+  <rect x="12" y="72" width="186" height="13" rx="1.5" fill="#eef4ff" stroke="#2b5fb8" stroke-width="0.4"/>
+  <text x="16" y="77.5" font-size="3.4" font-weight="bold" fill="#2b5fb8">어느 변을 로봇 앞으로 두든 상관없습니다</text>
+  <text x="16" y="82.5" font-size="3.2" fill="#333">앞뒤·좌우는 노트북에서 <tspan font-weight="bold">python doa.py --orient</tspan> 이 소리를 내보며 정합니다. 여기서는 네 구멍이 정사각이기만 하면 됩니다.</text>
+
+  <!-- 165mm square : x 22.5..187.5 , y 92..257 -->
+  <rect x="22.5" y="92" width="165" height="165" fill="none" stroke="#999" stroke-width="0.3" stroke-dasharray="2 1.5"/>
+  <line x1="22.5" y1="92" x2="187.5" y2="257" stroke="#e4e4e4" stroke-width="0.2"/>
+  <line x1="187.5" y1="92" x2="22.5" y2="257" stroke="#e4e4e4" stroke-width="0.2"/>
+
+  <!-- corner targets -->
+  <g stroke="#000" stroke-width="0.4">
+    <line x1="15" y1="92" x2="30" y2="92"/><line x1="22.5" y1="84.5" x2="22.5" y2="99.5"/>
+    <line x1="180" y1="92" x2="195" y2="92"/><line x1="187.5" y1="84.5" x2="187.5" y2="99.5"/>
+    <line x1="15" y1="257" x2="30" y2="257"/><line x1="22.5" y1="249.5" x2="22.5" y2="264.5"/>
+    <line x1="180" y1="257" x2="195" y2="257"/><line x1="187.5" y1="249.5" x2="187.5" y2="264.5"/>
+  </g>
+  <g fill="none" stroke="#000" stroke-width="0.3">
+    <circle cx="22.5" cy="92" r="2.5"/><circle cx="187.5" cy="92" r="2.5"/>
+    <circle cx="22.5" cy="257" r="2.5"/><circle cx="187.5" cy="257" r="2.5"/>
+  </g>
+
+  <!-- mic board outlines 14 x 20 mm -->
+  <g fill="none" stroke="#1a73e8" stroke-width="0.3" stroke-dasharray="1.2 1">
+    <rect x="15.5" y="82" width="14" height="20" rx="1"/>
+    <rect x="180.5" y="82" width="14" height="20" rx="1"/>
+    <rect x="15.5" y="247" width="14" height="20" rx="1"/>
+    <rect x="180.5" y="247" width="14" height="20" rx="1"/>
+  </g>
+
+  <!-- numbers + wiring -->
+  <g font-size="5.5" font-weight="bold" fill="#0b7a32" text-anchor="middle">
+    <text x="22.5" y="107.5">1</text><text x="187.5" y="107.5">2</text>
+  </g>
+  <g font-size="5.5" font-weight="bold" fill="#c75000" text-anchor="middle">
+    <text x="22.5" y="245">3</text><text x="187.5" y="245">4</text>
+  </g>
+  <g font-size="3.2" fill="#0b7a32" text-anchor="middle">
+    <text x="22.5" y="113">GPIO32 · L/R→GND</text>
+    <text x="187.5" y="113">GPIO32 · L/R→3V3</text>
+  </g>
+  <g font-size="3.2" fill="#c75000" text-anchor="middle">
+    <text x="22.5" y="239">GPIO33 · L/R→GND</text>
+    <text x="187.5" y="239">GPIO33 · L/R→3V3</text>
+  </g>
+
+  <!-- dimensions -->
+  <line x1="22.5" y1="174.5" x2="187.5" y2="174.5" stroke="#000" stroke-width="0.4"/>
+  <text x="105" y="171.5" font-size="4.5" font-weight="bold" text-anchor="middle" fill="#000">165 mm</text>
+  <line x1="105" y1="92" x2="105" y2="257" stroke="#000" stroke-width="0.4"/>
+  <text x="101" y="205" font-size="4.5" font-weight="bold" text-anchor="middle" fill="#000"
+        transform="rotate(-90 101 205)">165 mm</text>
+
+  <!-- ESP32 box -->
+  <rect x="118" y="186" width="55" height="28" rx="1.5" fill="none" stroke="#666" stroke-width="0.3" stroke-dasharray="1.5 1.5"/>
+  <text x="145.5" y="198" font-size="3.4" text-anchor="middle" fill="#666">ESP32</text>
+  <text x="145.5" y="203" font-size="2.8" text-anchor="middle" fill="#999">여기쯤 두면 선이 짧습니다</text>
+
+  <!-- notes -->
+  <text x="12" y="276" font-size="3.6" font-weight="bold" fill="#000">② 붙일 때</text>
+  <text x="12" y="281.5" font-size="3.2" fill="#333">· ✛ 중심을 <tspan font-weight="bold">마이크 구멍</tspan>에 맞추세요. 기판 가운데가 아닙니다 — 소리가 들어오는 점이 기준입니다.</text>
+  <text x="12" y="286" font-size="3.2" fill="#333">· 같은 GPIO 를 쓰는 두 개는 <tspan font-weight="bold">L/R 을 반드시 다르게</tspan>. 둘 다 GND 면 같은 슬롯을 밀어 신호가 깨집니다.</text>
+  <text x="12" y="290.5" font-size="3.2" fill="#333">· 3M 폼 양면테이프로 <tspan font-weight="bold">띄워서</tspan> 붙이고, 테이프가 구멍 위를 덮지 않게 양 끝에만.</text>
+  <text x="12" y="295" font-size="3.2" fill="#333">· 다 붙인 뒤 <tspan font-weight="bold">python tools/check_array.py</tspan> 로 극성·중복·축 일치를 확인하세요.</text>
+</svg>

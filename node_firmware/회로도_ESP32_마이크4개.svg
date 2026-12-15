@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 880" width="1180" height="880" font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif">
+  <rect width="1180" height="880" fill="#ffffff"/>
+
+  <text x="40" y="34" font-size="21" font-weight="bold" fill="#202124">ESP32 1대 + INMP441 4개 — 소리 방향 어레이</text>
+  <text x="40" y="54" font-size="13" fill="#5f6368">클럭(BCLK·WS)을 4개가 공유합니다. 그래야 4채널 샘플이 정렬되어 시간차 계산이 됩니다.</text>
+
+  <!-- ESP32 -->
+  <rect x="40" y="76" width="172" height="234" rx="6" fill="#f1f3f4" stroke="#202124" stroke-width="2"/>
+  <text x="126" y="102" font-size="14" font-weight="bold" text-anchor="middle" fill="#202124">ESP32 DevKitC</text>
+  <text x="126" y="119" font-size="11" text-anchor="middle" fill="#5f6368">WROOM-32D</text>
+
+  <text x="204" y="144" font-size="11.5" text-anchor="end" fill="#d93025">3V3</text>
+  <text x="204" y="174" font-size="11.5" text-anchor="end" fill="#202124">GND</text>
+  <text x="204" y="204" font-size="11.5" text-anchor="end" fill="#1a73e8">GPIO14</text>
+  <text x="204" y="234" font-size="11.5" text-anchor="end" fill="#7b1fa2">GPIO15</text>
+  <text x="204" y="264" font-size="11.5" text-anchor="end" fill="#188038">GPIO32</text>
+  <text x="204" y="294" font-size="11.5" text-anchor="end" fill="#e8710a">GPIO33</text>
+
+  <!-- bus lines -->
+  <g stroke-width="2.5" fill="none">
+    <line x1="212" y1="140" x2="1150" y2="140" stroke="#d93025"/>
+    <line x1="212" y1="170" x2="1150" y2="170" stroke="#202124"/>
+    <line x1="212" y1="200" x2="1150" y2="200" stroke="#1a73e8"/>
+    <line x1="212" y1="230" x2="1150" y2="230" stroke="#7b1fa2"/>
+    <line x1="212" y1="260" x2="840"  y2="260" stroke="#188038"/>
+    <line x1="212" y1="290" x2="1150" y2="290" stroke="#e8710a"/>
+  </g>
+
+  <g font-size="12" font-weight="bold">
+    <text x="1156" y="144" fill="#d93025">3V3</text>
+    <text x="1156" y="174" fill="#202124">GND</text>
+    <text x="1156" y="204" fill="#1a73e8">BCLK</text>
+    <text x="1156" y="234" fill="#7b1fa2">WS</text>
+    <text x="846"  y="264" fill="#188038">SD-A</text>
+    <text x="1156" y="294" fill="#e8710a">SD-B</text>
+  </g>
+
+  <!-- MIC 1 -->
+  <g>
+    <line x1="268" y1="420" x2="268" y2="140" stroke="#d93025" stroke-width="2"/>
+    <line x1="300" y1="420" x2="300" y2="170" stroke="#202124" stroke-width="2"/>
+    <line x1="332" y1="420" x2="332" y2="200" stroke="#1a73e8" stroke-width="2"/>
+    <line x1="364" y1="420" x2="364" y2="230" stroke="#7b1fa2" stroke-width="2"/>
+    <line x1="396" y1="420" x2="396" y2="260" stroke="#188038" stroke-width="2"/>
+    <line x1="428" y1="420" x2="428" y2="170" stroke="#202124" stroke-width="2"/>
+    <circle cx="268" cy="140" r="4.5" fill="#d93025"/><circle cx="300" cy="170" r="4.5" fill="#202124"/>
+    <circle cx="332" cy="200" r="4.5" fill="#1a73e8"/><circle cx="364" cy="230" r="4.5" fill="#7b1fa2"/>
+    <circle cx="396" cy="260" r="4.5" fill="#188038"/><circle cx="428" cy="170" r="4.5" fill="#202124"/>
+    <rect x="248" y="420" width="200" height="118" rx="6" fill="#ffffff" stroke="#202124" stroke-width="2"/>
+    <g font-size="10" text-anchor="middle" fill="#3c4043">
+      <text x="268" y="436">VDD</text><text x="300" y="436">GND</text><text x="332" y="436">SCK</text>
+      <text x="364" y="436">WS</text><text x="396" y="436">SD</text><text x="428" y="436">L/R</text>
+    </g>
+    <line x1="252" y1="444" x2="444" y2="444" stroke="#dadce0"/>
+    <text x="348" y="478" font-size="15" font-weight="bold" text-anchor="middle" fill="#202124">INMP441  ①</text>
+    <text x="348" y="500" font-size="11.5" text-anchor="middle" fill="#188038">SD → SD-A</text>
+    <text x="348" y="520" font-size="11.5" text-anchor="middle" fill="#202124">L/R → GND  (왼쪽 채널)</text>
+  </g>
+
+  <!-- MIC 2 -->
+  <g>
+    <line x1="500" y1="420" x2="500" y2="140" stroke="#d93025" stroke-width="2"/>
+    <line x1="532" y1="420" x2="532" y2="170" stroke="#202124" stroke-width="2"/>
+    <line x1="564" y1="420" x2="564" y2="200" stroke="#1a73e8" stroke-width="2"/>
+    <line x1="596" y1="420" x2="596" y2="230" stroke="#7b1fa2" stroke-width="2"/>
+    <line x1="628" y1="420" x2="628" y2="260" stroke="#188038" stroke-width="2"/>
+    <line x1="660" y1="420" x2="660" y2="140" stroke="#d93025" stroke-width="2"/>
+    <circle cx="500" cy="140" r="4.5" fill="#d93025"/><circle cx="532" cy="170" r="4.5" fill="#202124"/>
+    <circle cx="564" cy="200" r="4.5" fill="#1a73e8"/><circle cx="596" cy="230" r="4.5" fill="#7b1fa2"/>
+    <circle cx="628" cy="260" r="4.5" fill="#188038"/><circle cx="660" cy="140" r="4.5" fill="#d93025"/>
+    <rect x="480" y="420" width="200" height="118" rx="6" fill="#ffffff" stroke="#202124" stroke-width="2"/>
+    <g font-size="10" text-anchor="middle" fill="#3c4043">
+      <text x="500" y="436">VDD</text><text x="532" y="436">GND</text><text x="564" y="436">SCK</text>
+      <text x="596" y="436">WS</text><text x="628" y="436">SD</text><text x="660" y="436">L/R</text>
+    </g>
+    <line x1="484" y1="444" x2="676" y2="444" stroke="#dadce0"/>
+    <text x="580" y="478" font-size="15" font-weight="bold" text-anchor="middle" fill="#202124">INMP441  ②</text>
+    <text x="580" y="500" font-size="11.5" text-anchor="middle" fill="#188038">SD → SD-A  (①과 공유)</text>
+    <text x="580" y="520" font-size="11.5" text-anchor="middle" fill="#d93025">L/R → 3V3  (오른쪽 채널)</text>
+  </g>
+
+  <!-- MIC 3 -->
+  <g>
+    <line x1="732" y1="420" x2="732" y2="140" stroke="#d93025" stroke-width="2"/>
+    <line x1="764" y1="420" x2="764" y2="170" stroke="#202124" stroke-width="2"/>
+    <line x1="796" y1="420" x2="796" y2="200" stroke="#1a73e8" stroke-width="2"/>
+    <line x1="828" y1="420" x2="828" y2="230" stroke="#7b1fa2" stroke-width="2"/>
+    <line x1="860" y1="420" x2="860" y2="290" stroke="#e8710a" stroke-width="2"/>
+    <line x1="892" y1="420" x2="892" y2="170" stroke="#202124" stroke-width="2"/>
+    <circle cx="732" cy="140" r="4.5" fill="#d93025"/><circle cx="764" cy="170" r="4.5" fill="#202124"/>
+    <circle cx="796" cy="200" r="4.5" fill="#1a73e8"/><circle cx="828" cy="230" r="4.5" fill="#7b1fa2"/>
+    <circle cx="860" cy="290" r="4.5" fill="#e8710a"/><circle cx="892" cy="170" r="4.5" fill="#202124"/>
+    <rect x="712" y="420" width="200" height="118" rx="6" fill="#ffffff" stroke="#202124" stroke-width="2"/>
+    <g font-size="10" text-anchor="middle" fill="#3c4043">
+      <text x="732" y="436">VDD</text><text x="764" y="436">GND</text><text x="796" y="436">SCK</text>
+      <text x="828" y="436">WS</text><text x="860" y="436">SD</text><text x="892" y="436">L/R</text>
+    </g>
+    <line x1="716" y1="444" x2="908" y2="444" stroke="#dadce0"/>
+    <text x="812" y="478" font-size="15" font-weight="bold" text-anchor="middle" fill="#202124">INMP441  ③</text>
+    <text x="812" y="500" font-size="11.5" text-anchor="middle" fill="#e8710a">SD → SD-B</text>
+    <text x="812" y="520" font-size="11.5" text-anchor="middle" fill="#202124">L/R → GND</text>
+  </g>
+
+  <!-- MIC 4 -->
+  <g>
+    <line x1="964"  y1="420" x2="964"  y2="140" stroke="#d93025" stroke-width="2"/>
+    <line x1="996"  y1="420" x2="996"  y2="170" stroke="#202124" stroke-width="2"/>
+    <line x1="1028" y1="420" x2="1028" y2="200" stroke="#1a73e8" stroke-width="2"/>
+    <line x1="1060" y1="420" x2="1060" y2="230" stroke="#7b1fa2" stroke-width="2"/>
+    <line x1="1092" y1="420" x2="1092" y2="290" stroke="#e8710a" stroke-width="2"/>
+    <line x1="1124" y1="420" x2="1124" y2="140" stroke="#d93025" stroke-width="2"/>
+    <circle cx="964"  cy="140" r="4.5" fill="#d93025"/><circle cx="996"  cy="170" r="4.5" fill="#202124"/>
+    <circle cx="1028" cy="200" r="4.5" fill="#1a73e8"/><circle cx="1060" cy="230" r="4.5" fill="#7b1fa2"/>
+    <circle cx="1092" cy="290" r="4.5" fill="#e8710a"/><circle cx="1124" cy="140" r="4.5" fill="#d93025"/>
+    <rect x="944" y="420" width="200" height="118" rx="6" fill="#ffffff" stroke="#202124" stroke-width="2"/>
+    <g font-size="10" text-anchor="middle" fill="#3c4043">
+      <text x="964" y="436">VDD</text><text x="996" y="436">GND</text><text x="1028" y="436">SCK</text>
+      <text x="1060" y="436">WS</text><text x="1092" y="436">SD</text><text x="1124" y="436">L/R</text>
+    </g>
+    <line x1="948" y1="444" x2="1140" y2="444" stroke="#dadce0"/>
+    <text x="1044" y="478" font-size="15" font-weight="bold" text-anchor="middle" fill="#202124">INMP441  ④</text>
+    <text x="1044" y="500" font-size="11.5" text-anchor="middle" fill="#e8710a">SD → SD-B  (③과 공유)</text>
+    <text x="1044" y="520" font-size="11.5" text-anchor="middle" fill="#d93025">L/R → 3V3</text>
+  </g>
+
+  <!-- array layout -->
+  <rect x="40" y="570" width="330" height="280" rx="8" fill="#fafafa" stroke="#dadce0" stroke-width="1.5"/>
+  <text x="56" y="596" font-size="14" font-weight="bold" fill="#202124">마이크 배치 (위에서 본 모습)</text>
+
+  <line x1="205" y1="625" x2="205" y2="648" stroke="#1a73e8" stroke-width="2"/>
+  <polygon points="205,618 200,630 210,630" fill="#1a73e8"/>
+  <text x="222" y="630" font-size="11.5" fill="#5f6368">어느 쪽이든 됨</text>
+
+  <rect x="145" y="665" width="120" height="120" fill="none" stroke="#5f6368" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <circle cx="145" cy="665" r="13" fill="#1a73e8"/><text x="145" y="670" font-size="12" font-weight="bold" text-anchor="middle" fill="#fff">1</text>
+  <circle cx="265" cy="665" r="13" fill="#1a73e8"/><text x="265" y="670" font-size="12" font-weight="bold" text-anchor="middle" fill="#fff">2</text>
+  <circle cx="145" cy="785" r="13" fill="#e8710a"/><text x="145" y="790" font-size="12" font-weight="bold" text-anchor="middle" fill="#fff">3</text>
+  <circle cx="265" cy="785" r="13" fill="#e8710a"/><text x="265" y="790" font-size="12" font-weight="bold" text-anchor="middle" fill="#fff">4</text>
+
+  <line x1="145" y1="815" x2="265" y2="815" stroke="#202124" stroke-width="1.2"/>
+  <line x1="145" y1="810" x2="145" y2="820" stroke="#202124" stroke-width="1.2"/>
+  <line x1="265" y1="810" x2="265" y2="820" stroke="#202124" stroke-width="1.2"/>
+  <text x="205" y="835" font-size="12" text-anchor="middle" fill="#202124">16.5 cm</text>
+  <text x="300" y="730" font-size="11.5" text-anchor="middle" fill="#5f6368">정사각형</text>
+
+  <!-- notes -->
+  <rect x="396" y="570" width="748" height="280" rx="8" fill="#fafafa" stroke="#dadce0" stroke-width="1.5"/>
+  <text x="414" y="596" font-size="14" font-weight="bold" fill="#202124">꼭 지킬 것</text>
+
+  <text x="414" y="622" font-size="12.5" fill="#1a73e8" font-weight="bold">· I2S1 은 슬레이브로 설정합니다. 클럭을 새로 만들면 4채널이 어긋나 방향이 안 나옵니다.</text>
+  <text x="432" y="641" font-size="11.5" fill="#5f6368">I2S0 이 GPIO14·15 로 BCLK·WS 를 내보내고, I2S1 은 같은 두 핀을 입력으로 받습니다. 배선은 위 그림 그대로입니다.</text>
+  <text x="414" y="668" font-size="12.5" fill="#d93025" font-weight="bold">· VDD 는 3V3 입니다. 5V 레일에서 따면 마이크가 망가집니다.</text>
+  <text x="414" y="694" font-size="12.5" fill="#3c4043">· 같은 SD 선을 쓰는 두 마이크는 <tspan font-weight="bold">L/R 을 반드시 다르게</tspan> — 하나는 GND, 하나는 3V3.</text>
+  <text x="414" y="720" font-size="12.5" fill="#3c4043">· 방향 계산은 <tspan font-weight="bold">48kHz</tspan> 로 올리세요. 16kHz 면 한 샘플이 21mm 라 너무 거칩니다.</text>
+  <text x="432" y="739" font-size="11.5" fill="#5f6368">48kHz 면 7mm. 16.5cm 간격이면 최대 지연이 481µs ≈ 23샘플입니다.</text>
+  <text x="414" y="766" font-size="12.5" fill="#3c4043">· 앞뒤·좌우는 <tspan font-weight="bold">doa.py --orient</tspan> 이 정합니다. 붙일 때 방향을 고민하지 마세요.</text>
+  <text x="414" y="792" font-size="12.5" fill="#3c4043">· 마이크 선은 짧게. I2S 클럭이 빨라서 <tspan font-weight="bold">40cm 넘으면</tspan> 불안정해질 수 있습니다.</text>
+  <text x="414" y="822" font-size="12" fill="#5f6368">GPIO14·15·32·33 은 바꿔도 됩니다. 단 GPIO6~11(플래시)과 GPIO12 는 피하세요.</text>
+</svg>

@@ -1,0 +1,318 @@
+# SoundSense API 명세
+
+울음 방향 인식 서버
+담당: 박기용 (소리)
+적용 버전: `kinder.cry.v2`
+작성일: 2026-12-15
+
+## 1. 범위
+
+SoundSense 는 **센서**입니다. 울음이 있는지, 어느 쪽인지, 가까운지 먼지를 알려 줍니다.
+
+하지 않는 것
+
+```
+로봇을 돌리거나 움직이지 않음
+무엇을 할지 정하지 않음
+먼저 연결을 걸지 않음
+```
+
+판단 근거를 같이 내려보내므로 받는 쪽이 자기 기준으로 다시 판단할 수 있습니다.
+
+```
+마이크 어레이 → SoundSense (노트북)
+                     ▲
+                     │ temi 앱이 붙습니다
+                temi 안드로이드 앱
+```
+
+temi 앱은 연결 두 개를 들고 있게 됩니다.
+
+| 연결 | 상대 | 오가는 것 |
+|---|---|---|
+| `/ws/robot` | RuleEngine 8000 | 로봇 명령을 받음 |
+| `/ws/cry` | SoundSense 8081 | 울음 정보를 받음 |
+
+둘을 나눈 이유: 울음 정보와 로봇 명령이 섞이지 않습니다. 앱이 울음을 받아서 스스로 판단하거나, RuleEngine 에 물어보거나 고를 수 있습니다.
+
+마이크와 SoundSense 사이는 내부 구현입니다. `node_firmware/README_어레이.md` 를 보십시오.
+
+## 2. 공통 규칙
+
+주소
+
+```
+ws://<노트북>:8081/ws/cry      실시간
+http://<노트북>:8080/api/cry   한 번만
+```
+
+좌표: 로봇 정면이 0도, 오른쪽이 +, 범위 -180 ~ +180
+
+시각: 유닉스 초(소수점 포함)
+
+문자: UTF-8, JSON
+
+빠진 값: 필드를 생략하지 않고 `null` 로 보냅니다
+
+temi 의 `turnBy` 는 양수가 반시계입니다. 돌릴 때는 `-theta` 를 넣으십시오. SoundSense 는 회전값을 계산해 주지 않습니다.
+
+## 3. WebSocket
+
+### 붙기
+
+```
+ws://<노트북>:8081/ws/cry
+```
+
+경로가 다르면 코드 1008 로 닫습니다.
+
+붙자마자 현재 상태를 한 번 받습니다. 그래야 다음 울음까지 아무것도 모르는 채로 기다리지 않습니다.
+
+### 받는 시점
+
+| 시점 | `cry.phase` |
+|---|---|
+| 붙었을 때 | 마지막 울음의 phase, 없으면 `cry` 가 `null` |
+| 울음 확정 | `final` |
+| 울고 있는 동안 | `track` (미구현) |
+| 울음 끊김 | `end` |
+
+조용할 때는 아무것도 보내지 않습니다.
+
+### 끊김 확인
+
+15초마다 WebSocket 핑이 나갑니다. 라이브러리가 자동으로 처리하므로 앱에서 따로 할 일은 없습니다. 30초 안에 핑도 메시지도 없으면 끊어진 것으로 보고 다시 붙으십시오.
+
+### 보내는 것
+
+없습니다. 앱이 무엇을 보내도 무시합니다. 연결을 열어 두는 용도입니다.
+
+## 4. 메시지
+
+WebSocket 메시지와 `GET /api/cry` 응답이 같은 모양입니다.
+
+```json
+{
+  "schema":  "kinder.cry.v2",
+  "server":  "SoundSense",
+  "now":     1797320455.8,
+  "crying":  true,
+  "cry": {
+    "event_id":  "cry_1797320450_9",
+    "phase":     "final",
+    "started":   1797320450.412,
+    "updated":   1797320455.6,
+    "duration":  5.2,
+
+    "score":     0.86,
+    "yamnet":    0.41,
+
+    "theta":     39.8,
+    "side":      "오른쪽",
+    "conf":      0.72,
+    "width_deg": 50.0,
+
+    "dist":      "unknown",
+    "dist_conf": 0.0,
+    "spl_est":   null,
+    "sharpness": null,
+
+    "warn":      []
+  },
+  "sensor": {
+    "ok":              true,
+    "last_audio_sec":  0.1,
+    "calibrated":      true,
+    "peak_pct":        18.31
+  }
+}
+```
+
+### 최상위
+
+| 이름 | 형 | 뜻 |
+|---|---|---|
+| `schema` | string | 고정 `kinder.cry.v2`. 받는 쪽은 이 값으로 갈라 읽습니다 |
+| `server` | string | 고정 `SoundSense` |
+| `now` | float | 메시지를 만든 시각 |
+| `crying` | bool | **지금** 울고 있는지 |
+| `cry` | object | 지금 울음, 또는 마지막으로 끝난 울음. 한 번도 없었으면 `null` |
+| `sensor` | object | SoundSense 자신의 상태 |
+
+`crying` 이 `false` 일 때 `cry` 는 과거 기록입니다. 지금 울고 있는지는 **반드시 `crying` 으로** 판단하십시오.
+
+### cry
+
+| 이름 | 형 | 뜻 |
+|---|---|---|
+| `event_id` | string | 울음 한 번의 식별자. 이어지는 동안 바뀌지 않습니다 |
+| `phase` | string | `final`, `track`, `end` |
+| `started` | float | 울음이 확정된 시각 |
+| `updated` | float | 방향을 마지막으로 다시 잰 시각 |
+| `duration` | float | `updated - started` |
+| `score` | float | 0 ~ 1. 규칙 점수와 YAMNet 문지기를 곱한 값 |
+| `yamnet` | float | 0 ~ 1. 모델이 없으면 `null` |
+| `theta` | float | 방위각 -180 ~ +180 |
+| `side` | string | `앞`(25도 이내), `오른쪽`, `왼쪽`, `뒤`(155도 바깥) |
+| `conf` | float | 0 ~ 1. 방향을 얼마나 믿을 수 있는지 |
+| `width_deg` | float | 방향 분포의 봉우리 폭. 좁을수록 믿을 만합니다 |
+| `dist` | string | `near`, `far`, `unknown` (6장) |
+| `dist_conf` | float | 0 ~ 1 |
+| `spl_est` | float | 어레이 위치에서 추정한 음압 dB SPL |
+| `sharpness` | float | 0 ~ 1. 직접음이 잔향보다 얼마나 센지 |
+| `warn` | string[] | 품질 경고 (7장). 빈 배열이면 이상 없음 |
+
+같은 `event_id` 가 계속 오면 같은 울음입니다. 알림을 새로 띄우지 말고 하나를 갱신하십시오.
+
+### sensor
+
+| 이름 | 형 | 뜻 |
+|---|---|---|
+| `ok` | bool | 소리가 들어오고 보정도 끝났을 때만 `true` |
+| `last_audio_sec` | float | 마지막으로 소리가 들어온 지 몇 초 지났는지. 2초를 넘으면 끊긴 것 |
+| `calibrated` | bool | 방향 보정이 끝났는지. `false` 면 `theta` 를 믿지 마십시오 |
+| `peak_pct` | float | 최근 음량 백분율. 0 에 가까우면 마이크가 안 잡히는 것 |
+
+`sensor.ok` 가 `false` 면 `cry` 안의 값은 전부 믿을 수 없습니다. **먼저 이것을 보십시오.**
+
+## 5. GET /api/cry
+
+한 번만 물을 때 씁니다. 응답은 4장과 같습니다.
+
+```http
+GET http://<노트북>:8080/api/cry
+```
+
+폴링 주기
+
+| 쓰는 곳 | 주기 |
+|---|---|
+| 같은 랜 | 1초 |
+| 인터넷 건너 | 3 ~ 5초 |
+
+실시간이 필요하면 폴링 주기를 줄이지 말고 WebSocket 을 쓰십시오. 0.25초보다 자주 부르면 분석에 쓸 CPU 를 가져갑니다.
+
+`http://<노트북>:8080/data` 도 열려 있지만 그쪽은 화면용입니다. 내부 값이 다 들어 있고 모양이 언제든 바뀝니다. 밖에서 쓰는 쪽은 `/api/cry` 만 보십시오.
+
+## 6. 거리 판정
+
+`near` 는 2m 이내, `far` 는 그 바깥입니다. 두 단계만 냅니다.
+
+### 왜 두 단계인가
+
+165mm 어레이로는 파면 곡률을 읽을 수 없습니다. 0.5m 바깥에서는 평면파와 구분되지 않습니다.
+
+절대 음량만으로도 안 됩니다. 울음의 1m 음압이 아기와 상태에 따라 75 ~ 110 dB 로 벌어집니다.
+
+쓰는 신호는 직접음 대 잔향 비입니다. 직접음은 거리의 제곱으로 줄고 잔향은 거의 일정합니다. 실습실(240 세제곱미터, 잔향 0.6초) 기준 임계거리가 1.1m 라서 두 단계의 경계로 쓸 수 있습니다.
+
+### 입력
+
+| 신호 | 필드 | 가까울수록 |
+|---|---|---|
+| 절대 음량 | `spl_est` | 큼 |
+| 봉우리 폭 | `width_deg` | 좁음 |
+| 봉우리 선명도 | `sharpness` | 높음 |
+
+세 값을 그대로 내려보냅니다. 받는 쪽이 `dist` 를 안 믿고 직접 판단해도 됩니다.
+
+### 눈금
+
+1m 에서 다섯 번, 4m 에서 다섯 번 울음을 내면 경계가 정해지고 `tools/doa_dist.json` 에 저장됩니다.
+
+눈금 파일이 없으면 `dist` 는 항상 `unknown`, `dist_conf` 는 `0.0` 입니다. 눈금 없이 그럴듯한 값을 내보내지 않습니다.
+
+## 7. 품질 경고
+
+| 값 | 뜻 |
+|---|---|
+| `low_conf` | `conf` 가 0.35 미만 |
+| `wide_peak` | 봉우리 폭 120도 초과 |
+| `no_calib` | 방향 보정 안 됨. 앞뒤가 뒤집힐 수 있음 |
+| `clipped` | 포화. 각도에 치우침이 생김 |
+| `packet_loss` | 소리 유실 25% 초과 |
+| `hardware` | 배선 이상. 시간차가 물리적으로 불가능하거나 극성이 뒤집힘 |
+
+SoundSense 는 경고가 있어도 보냅니다. 막지 않습니다. 쓸지 말지는 받는 쪽이 정합니다.
+
+권장 기준
+
+```
+돌릴 만함    warn 이 비었고 conf 0.5 이상
+방향만 참고  warn 에 low_conf 나 wide_peak
+쓰지 않음    warn 에 hardware, no_calib, clipped
+```
+
+## 8. 앱에서 붙기
+
+OkHttp 기준입니다.
+
+```kotlin
+val req = Request.Builder().url("ws://192.168.x.x:8081/ws/cry").build()
+client.newWebSocket(req, object : WebSocketListener() {
+    override fun onMessage(ws: WebSocket, text: String) {
+        val m = JSONObject(text)
+        if (m.getString("schema") != "kinder.cry.v2") return
+        if (!m.getJSONObject("sensor").getBoolean("ok")) return
+        if (!m.getBoolean("crying")) return
+        val cry = m.getJSONObject("cry")
+        if (cry.getJSONArray("warn").length() > 0) return
+        val theta = cry.getDouble("theta")
+        // 돌릴지 말지는 여기서 정합니다
+    }
+})
+```
+
+읽는 순서를 지키십시오.
+
+```
+1  schema 가 맞는가
+2  sensor.ok 가 true 인가
+3  crying 이 true 인가
+4  warn 이 비었는가
+5  그제서야 theta
+```
+
+### 노트북 주소 찾기
+
+앱이 노트북 주소를 알아야 붙습니다. 지금은 손으로 넣어야 합니다.
+
+SoundSense 는 2초마다 `<서브넷>.255:5006` 으로 `KASRV 5005` 를 브로드캐스트합니다. 마이크 노드가 서버를 찾는 데 쓰는 것인데, 앱도 같은 것을 주워서 보낸 쪽 IP 를 쓸 수 있습니다. 안드로이드 `NsdManager` 로 mDNS 를 쓰는 방법도 있습니다.
+
+앱 담당자와 정해야 할 부분입니다.
+
+## 9. 상태
+
+| 항목 | 상태 |
+|---|---|
+| WebSocket `/ws/cry` | 구현됨 |
+| `GET /api/cry` | 구현됨 |
+| `phase` `final` 과 `end` | 구현됨 |
+| `phase` `track` (울음 중 방향 갱신) | 미구현 |
+| 거리 2단계 | 필드만 확정, 눈금 절차 미구현 |
+| `spl_est`, `sharpness` | 항상 `null` |
+| 큰 소리가 섞일 때 | 간섭음이 분석 창 안에서 시작되면 그쪽 방향이 나옴. `conf` 와 `width_deg` 로 경고만 함 |
+| temi 자체 소음 | 미구현. 위치가 고정이라 일관된 방향을 만들어 신뢰도까지 높게 나옴 |
+| 사람 말소리 구분 | 어른은 갈림(F0 85 ~ 255Hz 대 300 ~ 600Hz). 아이 목소리(250 ~ 350Hz)는 겹침 |
+
+## 10. 띄우기
+
+```
+python tools/doa.py --live --ws 8081 --web 8080 --model models/yamnet.tflite
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `--ws PORT` | WebSocket. 생략하면 안 띄웁니다. 값 없이 `--ws` 면 8081 |
+| `--web PORT` | 대시보드와 `GET /api/cry` |
+| `--live` | 계속 들으며 울음이 뜨는 즉시 방향을 냄 |
+| `--model PATH` | YAMNet. 없으면 웃음소리를 못 거릅니다 |
+
+## 11. 버전
+
+| 버전 | 바뀐 것 |
+|---|---|
+| `kinder.cry.v1` | 분석 모듈이 `POST /api/doa` 로 각도를 올리고 서버가 받는 즉시 로봇을 돌림 |
+| `kinder.cry.v2` | 받는 쪽이 붙는 구조로 바꿈. 회전값 `turn_by` 를 뺌. `dist`, `warn`, `sensor` 추가 |
+
+v1 과 호환되지 않습니다. v1 은 분석 모듈이 회전을 지시하는 구조였습니다.
