@@ -25,7 +25,7 @@ launchd 작업이 없으면 `update.sh` 가 `nohup` 으로 직접 띄우고 PID 
 ## 맥에 등록하기
 
 ```
-git clone https://github.com/MobileRobot-SonEum/SoundSense.git ~/SoundSense
+git clone -b deploy https://github.com/MobileRobot-SonEum/SoundSense.git ~/SoundSense
 cd ~/SoundSense
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -77,6 +77,7 @@ launchctl unload ~/Library/LaunchAgents/com.soundsense.server.plist
 | `SERVICE` | `com.soundsense.server` | 재시작할 launchd 작업 |
 | `LOGDIR` | `logs` | 직접 띄울 때 로그 폴더 |
 | `LOG_MAX_KB` | `20480` | 이보다 커지면 한 번 굴립니다 |
+| `SERVER_LOG` | 자동 | 서버가 쓰는 로그. launchd 면 `~/Library/Logs/SoundSense/server.log` |
 
 launchd 로 쓸 때는 plist 의 `EnvironmentVariables` 에 넣으세요. `PATH` 도 넣어야 합니다. launchd 는 로그인 셸의 PATH 를 물려받지 않아서 `git` 과 `python3` 를 못 찾습니다.
 
@@ -90,6 +91,8 @@ launchd 로 쓸 때는 plist 의 `EnvironmentVariables` 에 넣으세요. `PATH`
 git checkout -b deploy
 git push -u origin deploy
 ```
+
+**clone 할 때 `-b deploy` 를 빼면 안 됩니다.** `main` 에 떨어진 채로 `deploy` 를 따라가면, `main` 이 앞서 있을 때 `merge --ff-only` 가 "Already up to date" 로 성공해서 1분마다 서버를 껐다 켭니다. 스크립트가 HEAD 가 안 움직인 것을 보고 막지만, 처음부터 맞춰 두는 게 낫습니다.
 
 올릴 준비가 되면
 
@@ -108,6 +111,17 @@ git checkout deploy && git merge --ff-only main && git push
 | `git fetch 실패` | 망 문제 |
 | `설치 실패` | `requirements.txt` 설치가 안 됐습니다 |
 | `받은 코드가 import 되지 않습니다` | 새 코드가 깨졌습니다 |
+| `HEAD 가 안 움직였습니다` | 지금 브랜치가 따라가는 브랜치와 다릅니다 |
+
+검사에 실패하면 **받기 전 커밋으로 되돌립니다.** 작업 폴더에 깨진 코드를 남기면, 그때는 서버가 살아 있어도 나중에 재시동이나 `KeepAlive` 가 그 코드로 띄웁니다.
+
+실패한 커밋은 `.deploy-failed` 에 적어 두고 다시 시도하지 않습니다. 고친 커밋이 올라오면 자동으로 다시 갑니다. 같은 커밋을 다시 시도하게 하려면
+
+```
+bash deploy/update.sh --forget
+```
+
+`requirements.txt` 가 바뀌면 **새 venv 에서 설치와 import 를 확인한 뒤 교체합니다.** 설치는 `git reset` 으로 안 되돌아갑니다.
 
 ## 한 번에 한 대만
 

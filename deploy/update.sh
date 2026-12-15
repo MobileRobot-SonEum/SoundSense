@@ -3,36 +3,46 @@
 #
 #   bash deploy/update.sh
 #   bash deploy/update.sh --dry-run      받을 게 있는지만 봅니다
+#   bash deploy/update.sh --forget       실패 기록을 지우고 다시 시도하게 합니다
 #
 # 맥 기본 bash 3.2 에서 돕니다. 자동으로 돌리는 법은 deploy/README.md 를 보세요.
 #
-# 서버를 띄우는 방식이 두 가지입니다.
-#   launchd 작업이 등록돼 있으면  launchctl kickstart -k 로 재시작합니다.
-#   없으면                       nohup 으로 직접 띄우고 PID 파일로 관리합니다.
-# launchd 는 작업이 끝날 때 같은 프로세스 그룹을 정리하므로, 이 스크립트가
-# launchd 작업으로 돌면서 nohup 으로 서버를 띄우면 서버가 같이 죽습니다.
+# 원칙: **돌던 서버를 깨진 코드로 바꾸지 않습니다.**
+#   받은 코드가 설치되고 import 되는 것까지 확인한 뒤에만 서버를 바꿉니다.
+#   확인에 실패하면 받기 전 커밋으로 되돌립니다. 작업 폴더에 깨진 코드를
+#   남기면, 그때는 서버가 살아 있어도 나중에 재시동이나 KeepAlive 가
+#   그 코드로 띄웁니다.
 
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 BRANCH="${BRANCH:-main}"
 PIDFILE=".soundsense.pid"
+FAILFILE=".deploy-failed"
 LOGDIR="${LOGDIR:-logs}"
-LOG="$LOGDIR/soundsense.log"
-LOG_MAX_KB="${LOG_MAX_KB:-20480}"           # 20MB 넘으면 한 번 굴립니다
+LOG_MAX_KB="${LOG_MAX_KB:-20480}"
 MODEL="${MODEL:-models/yamnet.tflite}"
 WS_PORT="${WS_PORT:-8081}"
 WEB_PORT="${WEB_PORT:-8080}"
 VENV="${VENV:-.venv}"
-SERVICE="${SERVICE:-com.soundsense.server}"  # launchd 작업 이름. 없으면 직접 띄웁니다
+SERVICE="${SERVICE:-com.soundsense.server}"
 
 mkdir -p "$LOGDIR"
-
 say() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$1"; }
 
-# ── 파이썬 ──
-# 맥의 Homebrew 파이썬은 EXTERNALLY-MANAGED 라 pip install 이 거부됩니다
-# (PEP 668). 그래서 저장소 안에 .venv 를 만들어 씁니다.
+use_launchd() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl print "gui/$(id -u)/$SERVICE" >/dev/null 2>&1
+}
+
+# 서버가 실제로 쓰는 로그. launchd 가 띄우면 plist 가 정한 곳입니다.
+server_log() {
+  if [ -n "${SERVER_LOG:-}" ]; then echo "$SERVER_LOG"
+  elif use_launchd; then echo "$HOME/Library/Logs/SoundSense/server.log"
+  else echo "$LOGDIR/soundsense.log"; fi
+}
+LOG=$(server_log)
+
 pick_python() {
   if [ -n "${PY:-}" ]; then echo "$PY"; return; fi
   if [ -x "$VENV/bin/python" ]; then echo "$VENV/bin/python"; return; fi
@@ -41,36 +51,41 @@ pick_python() {
   echo python
 }
 
-ensure_venv() {
-  [ -x "$VENV/bin/python" ] && return 0
-  [ -x "$VENV/Scripts/python.exe" ] && return 0
-  local base
-  base=$(command -v python3 || command -v python) || {
-    say "파이썬이 없습니다"; return 1; }
-  say "$VENV 를 만듭니다"
-  "$base" -m venv "$VENV" || { say "venv 생성 실패"; return 1; }
-  "$(pick_python)" -m pip install -q --upgrade pip
+venv_python() {   # $1 = venv 경로
+  [ -x "$1/bin/python" ] && { echo "$1/bin/python"; return; }
+  [ -x "$1/Scripts/python.exe" ] && { echo "$1/Scripts/python.exe"; return; }
+  return 1
 }
 
-# ── launchd 를 쓰는가 ──
-use_launchd() {
-  command -v launchctl >/dev/null 2>&1 || return 1
-  launchctl print "gui/$(id -u)/$SERVICE" >/dev/null 2>&1
+make_venv() {     # $1 = 만들 경로
+  local base
+  base=$(command -v python3 || command -v python) || { say "파이썬이 없습니다"; return 1; }
+  rm -rf "$1"
+  "$base" -m venv "$1" || { say "venv 생성 실패 ($1)"; return 1; }
+  "$(venv_python "$1")" -m pip install -q --upgrade pip >/dev/null 2>&1
+}
+
+# 받은 코드가 쓸 만한지 — import 가 되는가
+import_ok() {     # $1 = 쓸 파이썬
+  "$1" -c "import sys; sys.path.insert(0,'tools'); import doa, soundsense, cry_detect" \
+       >>"$LOGDIR/update.log" 2>&1
 }
 
 running() {
-  if use_launchd; then return 0; fi          # launchd 가 알아서 살려 둡니다
+  use_launchd && return 0            # launchd 가 알아서 살려 둡니다
   [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
 }
 
+# 로그 굴리기 — launchd 가 연 파일은 mv 해도 계속 그 fd 에 쓰입니다.
+# 그래서 복사한 뒤 비웁니다 (copytruncate).
 roll_log() {
   [ -f "$LOG" ] || return 0
   local kb
   kb=$(du -k "$LOG" 2>/dev/null | awk '{print $1}')
-  [ -n "$kb" ] && [ "$kb" -gt "$LOG_MAX_KB" ] && {
-    say "로그가 ${kb}KB 라 굴립니다"
-    mv -f "$LOG" "$LOG.1"
-  }
+  [ -n "$kb" ] || return 0
+  [ "$kb" -gt "$LOG_MAX_KB" ] || return 0
+  say "로그가 ${kb}KB 라 굴립니다 ($LOG)"
+  cp -f "$LOG" "$LOG.1" 2>/dev/null && : > "$LOG"
   return 0
 }
 
@@ -83,8 +98,7 @@ stop() {
     i=0
     while [ $i -lt 20 ]; do
       kill -0 "$pid" 2>/dev/null || break
-      sleep 0.5
-      i=$((i + 1))
+      sleep 0.5; i=$((i + 1))
     done
     kill -0 "$pid" 2>/dev/null && { say "안 죽어서 강제 종료"; kill -9 "$pid" 2>/dev/null; }
   fi
@@ -98,17 +112,11 @@ start() {
     launchctl kickstart -k "gui/$(id -u)/$SERVICE"
     return $?
   fi
-
   PYBIN=$(pick_python)
   MODEL_ARG=()
-  if [ -f "$MODEL" ]; then
-    MODEL_ARG=(--model "$MODEL")
-  else
-    say "경고: $MODEL 이 없습니다. 규칙만으로는 웃음소리를 못 거릅니다"
-  fi
-
+  if [ -f "$MODEL" ]; then MODEL_ARG=(--model "$MODEL")
+  else say "경고: $MODEL 이 없습니다. 규칙만으로는 웃음소리를 못 거릅니다"; fi
   say "띄웁니다  ws:$WS_PORT  web:$WEB_PORT  ($PYBIN)"
-  # bash 3.2 는 빈 배열 "${A[@]}" 를 set -u 아래서 미정의로 봅니다.
   nohup "$PYBIN" -u tools/doa.py --live --ws "$WS_PORT" --web "$WEB_PORT" \
         ${MODEL_ARG[@]+"${MODEL_ARG[@]}"} >> "$LOG" 2>&1 &
   echo $! > "$PIDFILE"
@@ -116,11 +124,18 @@ start() {
   if kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     say "올라왔습니다 (pid $(cat "$PIDFILE"))"
   else
-    say "바로 죽었습니다. $LOG 끝부분:"
-    tail -n 15 "$LOG"
-    return 1
+    say "바로 죽었습니다. $LOG 끝부분:"; tail -n 15 "$LOG"; return 1
   fi
 }
+
+# ── 실패 기록 ──
+# 같은 커밋으로 1분마다 영원히 재시도하지 않게 적어 둡니다.
+failed_before() { [ -f "$FAILFILE" ] && grep -qx "$1" "$FAILFILE"; }
+mark_failed()   { echo "$1" >> "$FAILFILE"; }
+
+if [ "${1:-}" = "--forget" ]; then
+  rm -f "$FAILFILE"; say "실패 기록을 지웠습니다"; exit 0
+fi
 
 # ── 받을 게 있나 ──
 if ! git fetch --quiet origin "$BRANCH" 2>/dev/null; then
@@ -131,31 +146,33 @@ fi
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse "origin/$BRANCH")
 
-# set -u 아래서 인자 없이 "$1" 을 읽으면 죽습니다. launchd 가 그렇게 부릅니다.
 if [ "${1:-}" = "--dry-run" ]; then
-  if [ "$LOCAL" = "$REMOTE" ]; then
-    say "최신입니다 ($(git rev-parse --short HEAD))"
-  else
-    say "받을 게 있습니다: $(git log --oneline "HEAD..origin/$BRANCH" | wc -l | tr -d ' ')개"
-  fi
+  if [ "$LOCAL" = "$REMOTE" ]; then say "최신입니다 ($(git rev-parse --short HEAD))"
+  else say "받을 게 있습니다: $(git log --oneline "HEAD..origin/$BRANCH" | wc -l | tr -d ' ')개"; fi
+  failed_before "$REMOTE" && say "⚠️ 그 커밋은 전에 실패했습니다. --forget 으로 다시 시도"
   use_launchd && say "launchd 작업 $SERVICE 로 돕니다" || say "직접 띄우는 방식입니다"
+  say "서버 로그 $LOG"
   exit 0
 fi
 
 if [ "$LOCAL" = "$REMOTE" ]; then
-  running && exit 0                  # 할 일 없음. 조용히 끝냅니다
+  running && exit 0
   say "커밋은 최신인데 서버가 죽어 있습니다"
-  ensure_venv && start
-  exit $?
+  venv_python "$VENV" >/dev/null 2>&1 || make_venv "$VENV" || exit 1
+  start; exit $?
 fi
 
-# 로컬에 커밋 안 된 변경이 있으면 덮지 않습니다.
-# 서버에서 직접 고친 게 있을 수 있고, 그걸 말없이 날리면 안 됩니다.
+# 전에 실패한 커밋이면 받지 않습니다. 1분마다 같은 실패를 반복하지 않게.
+if failed_before "$REMOTE"; then
+  exit 0
+fi
+
 if ! git diff --quiet || ! git diff --cached --quiet; then
   say "로컬에 커밋 안 된 변경이 있어 멈춥니다. git status 를 보세요"
   exit 1
 fi
 
+BEFORE=$(git rev-parse HEAD)
 say "새 커밋 $(git log --oneline "HEAD..origin/$BRANCH" | wc -l | tr -d ' ')개를 받습니다"
 git log --oneline "HEAD..origin/$BRANCH" | sed 's/^/        /'
 
@@ -164,26 +181,50 @@ if ! git merge --ff-only "origin/$BRANCH"; then
   say "빨리감기가 안 됩니다 (갈라졌습니다). 사람이 봐야 합니다"
   exit 1
 fi
+AFTER=$(git rev-parse HEAD)
 REQ_AFTER=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
 
-ensure_venv || { say "venv 를 못 만들어 멈춥니다. 돌던 서버는 그대로 둡니다"; exit 1; }
-PYBIN=$(pick_python)
-
-if [ "$REQ_BEFORE" != "$REQ_AFTER" ]; then
-  say "requirements.txt 가 바뀌어 다시 설치합니다"
-  if ! "$PYBIN" -m pip install -q -r requirements.txt; then
-    say "설치 실패 — 돌던 서버를 그대로 둡니다. 사람이 봐야 합니다"
-    exit 1
-  fi
+# merge 가 성공했는데 HEAD 가 그대로일 수 있습니다. 지금 브랜치가 $BRANCH 가
+# 아니고 그보다 앞서 있으면 "Already up to date" 로 성공합니다. 그때 재시작하면
+# 1분마다 서버를 껐다 켭니다.
+if [ "$BEFORE" = "$AFTER" ]; then
+  say "받을 게 있다고 나왔지만 HEAD 가 안 움직였습니다 — 재시작하지 않습니다"
+  say "  지금 브랜치 $(git rev-parse --abbrev-ref HEAD), 따라가는 브랜치 $BRANCH"
+  say "  git checkout $BRANCH 로 맞추세요"
+  running || { venv_python "$VENV" >/dev/null 2>&1 || make_venv "$VENV"; start; }
+  exit 0
 fi
 
-# 받은 코드가 import 라도 되는지 보고 나서 바꿉니다. 안 그러면 멀쩡히 돌던
-# 서버를 죽이고 깨진 코드로 띄우게 됩니다.
-if ! "$PYBIN" -c "import sys; sys.path.insert(0, 'tools'); import doa, soundsense, cry_detect" 2>>"$LOG"; then
-  say "받은 코드가 import 되지 않습니다 — 돌던 서버를 그대로 둡니다"
-  say "$LOG 끝부분:"
-  tail -n 15 "$LOG"
-  exit 1
+# ── 검사 ──  실패하면 받기 전으로 되돌립니다
+revert() {
+  say "$BEFORE 로 되돌립니다"
+  git reset --hard --quiet "$BEFORE"
+  mark_failed "$AFTER"
+  say "$AFTER 를 실패로 적었습니다. 고친 커밋이 올라오면 다시 시도합니다"
+}
+
+if [ "$REQ_BEFORE" != "$REQ_AFTER" ]; then
+  # 설치는 git 으로 안 되돌아갑니다. 새 venv 에서 확인한 뒤 바꿉니다.
+  say "requirements.txt 가 바뀌어 새 venv 에서 확인합니다"
+  if ! make_venv "$VENV.new"; then revert; exit 1; fi
+  NEWPY=$(venv_python "$VENV.new")
+  if ! "$NEWPY" -m pip install -q -r requirements.txt; then
+    say "설치 실패"; rm -rf "$VENV.new"; revert; exit 1
+  fi
+  if ! import_ok "$NEWPY"; then
+    say "새 venv 에서 import 되지 않습니다"; tail -n 15 "$LOGDIR/update.log"
+    rm -rf "$VENV.new"; revert; exit 1
+  fi
+  say "확인됐습니다. venv 를 바꿉니다"
+  rm -rf "$VENV.old" && mv "$VENV" "$VENV.old" 2>/dev/null
+  mv "$VENV.new" "$VENV" || { say "venv 교체 실패"; revert; exit 1; }
+  rm -rf "$VENV.old"
+else
+  venv_python "$VENV" >/dev/null 2>&1 || make_venv "$VENV" || { revert; exit 1; }
+  if ! import_ok "$(pick_python)"; then
+    say "받은 코드가 import 되지 않습니다"; tail -n 15 "$LOGDIR/update.log"
+    revert; exit 1
+  fi
 fi
 
 stop

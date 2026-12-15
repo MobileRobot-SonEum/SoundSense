@@ -23,3 +23,9 @@ adb_오디오조사_*.txt
 
 # 업로드용 묶음
 *.zip
+
+# 배포 스크립트가 만드는 것
+.venv.new/
+.venv.old/
+.soundsense.pid
+.deploy-failed
