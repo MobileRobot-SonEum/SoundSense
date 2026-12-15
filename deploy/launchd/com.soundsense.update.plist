@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.soundsense.update</string>
+
+  <key>WorkingDirectory</key><string>__HOME__/SoundSense</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__HOME__/SoundSense/deploy/update.sh</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BRANCH</key><string>deploy</string>
+    <key>WEB_PORT</key><string>18080</string>
+    <key>SERVICE</key><string>com.soundsense.server</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/SoundSense/update.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/SoundSense/update.log</string>
+</dict>
+</plist>

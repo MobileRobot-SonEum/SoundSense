@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.soundsense.server</string>
+
+  <!-- __HOME__ 을 홈 경로로 바꾸세요. 예: /Users/parkg -->
+  <key>WorkingDirectory</key><string>__HOME__/SoundSense</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/SoundSense/.venv/bin/python</string>
+    <string>-u</string>
+    <string>tools/doa.py</string>
+    <string>--live</string>
+    <string>--ws</string><string>8081</string>
+    <string>--web</string><string>18080</string>
+    <string>--model</string><string>models/yamnet.tflite</string>
+  </array>
+
+  <!-- 죽으면 다시 띄웁니다. 갱신 작업은 kickstart -k 로 이걸 재시작합니다. -->
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/SoundSense/server.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/SoundSense/server.log</string>
+</dict>
+</plist>

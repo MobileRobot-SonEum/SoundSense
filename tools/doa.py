@@ -1028,8 +1028,9 @@ def prefix_map(ips):
     x.x.x.255 가 아니라 x.x.x.15 입니다. .255 로 보내면 서브넷 밖이라 게이트웨이로
     가서 버려집니다 (Firmware 세션이 Get-NetIPAddress 로 확인해 줬습니다).
 
-    윈도우에서 넷마스크를 파이썬 표준 라이브러리로 얻을 방법이 없어서
-    PowerShell 을 한 번 부릅니다. 주소 목록이 그대로면 캐시를 씁니다.
+    넷마스크를 파이썬 표준 라이브러리로 얻을 방법이 없어서 OS 도구를 한 번
+    부릅니다. 윈도우는 PowerShell, 맥과 리눅스는 ifconfig 입니다. 주소 목록이
+    그대로면 캐시를 씁니다.
     """
     global _PREFIX_CACHE
     key = tuple(sorted(ips))
@@ -1038,15 +1039,44 @@ def prefix_map(ips):
     out = {}
     try:
         import subprocess
-        p = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-NetIPAddress -AddressFamily IPv4 | "
-             'ForEach-Object { "$($_.IPAddress) $($_.PrefixLength)" }'],
-            capture_output=True, text=True, timeout=8)
-        for line in p.stdout.splitlines():
-            part = line.split()
-            if len(part) == 2 and part[1].isdigit():
-                out[part[0]] = int(part[1])
+        if sys.platform == "win32":
+            p = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-NetIPAddress -AddressFamily IPv4 | "
+                 'ForEach-Object { "$($_.IPAddress) $($_.PrefixLength)" }'],
+                capture_output=True, text=True, timeout=8)
+            for line in p.stdout.splitlines():
+                part = line.split()
+                if len(part) == 2 and part[1].isdigit():
+                    out[part[0]] = int(part[1])
+        else:
+            # 맥과 리눅스 — ifconfig 의 "inet A netmask 0xffffff00" 꼴.
+            # 리눅스는 netmask 를 점 표기로 내기도 해서 둘 다 받습니다.
+            p = subprocess.run(["ifconfig"], capture_output=True,
+                               text=True, timeout=8)
+            for line in p.stdout.splitlines():
+                t = line.split()
+                if len(t) < 4 or t[0] != "inet":
+                    continue
+                ip = t[1]
+                mask = None
+                for k, w in enumerate(t):
+                    if w in ("netmask", "mask") and k + 1 < len(t):
+                        mask = t[k + 1]
+                        break
+                if mask is None:
+                    continue
+                try:
+                    if mask.startswith("0x"):
+                        bits = bin(int(mask, 16)).count("1")
+                    elif "." in mask:
+                        bits = sum(bin(int(o)).count("1")
+                                   for o in mask.split("."))
+                    else:
+                        bits = int(mask)
+                    out[ip] = bits
+                except ValueError:
+                    continue
     except Exception as e:
         print(f"\n[알림] 넷마스크를 못 읽었습니다 ({type(e).__name__}) — "
               "전체 브로드캐스트만 씁니다")
