@@ -40,7 +40,7 @@ DEFAULT_PORT = 8081
 PING_SEC = 15.0
 
 # 품질 경고 기준 — 명세 7장과 같은 값이어야 합니다
-CONF_LOW = 0.35
+CONF_LOW = 0.40
 WIDTH_WIDE = 120.0
 LOST_MAX = 0.25
 
@@ -144,6 +144,8 @@ def snapshot(web, now=None, phase=None):
             # 겉보기에 멀쩡해서, 내보내지 않으면 받는 쪽도 배포 확인도
             # 못 잡습니다. "mediapipe", "tflite", 또는 null.
             "model": web.get("model"),
+            # temi 자체 소음을 배워서 빼고 있나. 꺼져 있으면 null.
+            "noise_ready": (web.get("noise") or {}).get("ready"),
             "model_err": web.get("model_err"),
         },
     }

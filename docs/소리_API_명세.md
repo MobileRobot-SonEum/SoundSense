@@ -138,6 +138,7 @@ WebSocket 메시지와 `GET /api/cry` 응답이 같은 모양입니다.
     "calibrated":      true,
     "peak_pct":        18.31,
     "model":           "mediapipe",
+    "noise_ready":     true,
     "model_err":       null
   }
 }
@@ -194,6 +195,7 @@ WebSocket 메시지와 `GET /api/cry` 응답이 같은 모양입니다.
 | `calibrated` | bool | 방향 보정이 끝났는지. `false` 면 `theta` 를 믿지 마십시오 |
 | `peak_pct` | float | 최근 음량 백분율. 0 에 가까우면 마이크가 안 잡히는 것 |
 | `model` | string | 울음 판별 모델. `mediapipe`, `tflite`, 또는 `null` |
+| `noise_ready` | bool | temi 자체 소음을 배워서 빼고 있는지. 켜진 뒤 약 7초는 `false`, 기능을 껐으면 `null` |
 | `model_err` | string | 모델이 안 올라온 이유. 정상이면 `null` |
 
 `sensor.ok` 가 `false` 면 소리가 안 들어오고 있다는 뜻이라 `cry` 안의 값은 전부 믿을 수 없습니다. **먼저 이것을 보십시오.**
@@ -257,7 +259,7 @@ GET http://<노트북>:8080/api/cry
 
 | 값 | 뜻 |
 |---|---|
-| `low_conf` | `conf` 가 0.35 미만 |
+| `low_conf` | `conf` 가 0.40 미만 |
 | `wide_peak` | 봉우리 폭 120도 초과 |
 | `no_calib` | 방향 보정 안 됨. 앞뒤가 뒤집힐 수 있음 |
 | `clipped` | 포화. 각도에 치우침이 생김 |
@@ -339,7 +341,7 @@ SoundSense 는 2초마다 `<서브넷>.255:5006` 으로 `KASRV 5005` 를 브로�
 | `spl_est`, `sharpness` | 항상 `null` |
 | `track` 갱신 주기 | 약 1초. 목표였던 0.25초는 아직 |
 | 큰 소리가 섞일 때 | 간섭음이 분석 창 안에서 시작되면 그쪽 방향이 나옴. 끊김이 없으면 위의 링 비움으로도 안 막힙니다 |
-| temi 자체 소음 | 미구현. 위치가 고정이라 일관된 방향을 만들어 신뢰도까지 높게 나옴 |
+| temi 자체 소음 | 팬, 라이다, 바퀴처럼 이어지는 소리는 스스로 배워서 뺌(`tools/ego_noise.py`). 실제 temi 소음으로는 아직 확인 전. temi 가 **말하는** 소리는 못 뺌 |
 | 사람 말소리 구분 | 어른은 갈림(F0 85 ~ 255Hz 대 300 ~ 600Hz). 아이 목소리(250 ~ 350Hz)는 겹침 |
 | 아이 둘이 동시에 | 10초 안이면 한 사건으로 묶입니다. `theta` 가 크게 뛰는 것으로만 짐작 가능 |
 | 증폭 자동 조절 | 12와 14 사이를 오가서 껐습니다. 13 고정 |

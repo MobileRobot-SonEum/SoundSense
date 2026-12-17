@@ -123,6 +123,7 @@ PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
   <div class="row"><span class="dim">길이</span><span id="bdur">-</span></div>
   <div class="row"><span class="dim">onset 창</span><span id="bons">-</span></div>
   <div class="row"><span class="dim">서버 전송</span><span id="bsent">-</span></div>
+  <div class="row"><span class="dim">temi 소음</span><span id="ego">-</span></div>
  </div>
 
  <div class="card clickable" onclick="location.href='/doa'" title="방위각 상세">
@@ -264,6 +265,10 @@ async function tick(){
       <div class="dim" style="margin-top:6px;font-size:12px">L/R 배선을 확인하세요.
       이 상태의 각도는 의미가 없어 서버로 보내지 않습니다.</div>`
    : (d.burst?`<span class="pill ok">배선 정상</span>`:'');
+ const eg=d.noise;
+ $('ego').innerHTML = !eg ? '<span class="pill warn">빼지 않음</span>'
+   : (eg.ready ? `<span class="pill ok">빼는 중</span> ${eg.sec}초 배움`
+               : '<span class="pill warn">배우는 중</span>');
  const b=d.burst;
  if(b){
   $('cry').innerHTML = b.cry===false ? '<span class="pill bad">울음 아님</span>'

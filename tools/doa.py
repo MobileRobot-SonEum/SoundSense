@@ -106,6 +106,8 @@ CALIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 # 울음 판별기가 같은 폴더에 있으면 울음 버스트만 계산합니다.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ego_noise import CONF_OK, EgoNoise          # temi 자체 소음 빼기
+
 try:
     from cry_detect import CryDetector
     HAVE_CRY = True
@@ -591,18 +593,22 @@ def polarity_check(x, sr):
             r = np.fft.irfft(Y[:, 0] * np.conj(Y[:, i]), nfft)
             r = np.concatenate([r[-maxlag:], r[:maxlag + 1]]) / (e[0] * e[i])
             rs.append(float(r[int(np.argmax(np.abs(r)))]))
-        # 피크가 약하면 부호가 잡음입니다 — 판단을 보류합니다.
-        # 팬·모니터 같은 웅웅거리는 정상 소음에서는 뚜렷한 피크가 안 섭니다.
-        # 믿을 만한 판정은 박수처럼 **광대역·충격음**이 들어왔을 때만 나옵니다.
-        if not rs or max(abs(v) for v in rs) < POL_MIN_PEAK:
-            return []
-        if all(v < -POL_MIN_PEAK for v in rs):
-            bad.append((0, max(rs)))          # 기준 채널 ① 이 뒤집힌 경우
-        else:
-            bad = [(i + 1, v) for i, v in enumerate(rs) if v < -POL_MIN_PEAK]
+        bad = polarity_from(rs)
     except Exception:
         pass                       # 검사 때문에 측정이 죽으면 안 됩니다
     return bad
+
+
+def polarity_from(rs):
+    """①과 ②③④ 의 상관 부호 세 개 → 뒤집힌 채널 목록."""
+    # 피크가 약하면 부호가 잡음입니다 — 판단을 보류합니다.
+    # 팬·모니터 같은 웅웅거리는 정상 소음에서는 뚜렷한 피크가 안 섭니다.
+    # 믿을 만한 판정은 박수처럼 **광대역·충격음**이 들어왔을 때만 나옵니다.
+    if not rs or max(abs(v) for v in rs) < POL_MIN_PEAK:
+        return []
+    if all(v < -POL_MIN_PEAK for v in rs):
+        return [(0, max(rs))]                 # 기준 채널 ① 이 뒤집힌 경우
+    return [(i + 1, v) for i, v in enumerate(rs) if v < -POL_MIN_PEAK]
 
 
 def tau_impossible(res, fs=SAMPLE_RATE):
@@ -678,9 +684,21 @@ def post_result(url, res, node, cry):
         print(f"   [전송 실패] {type(e).__name__}: {e}")
 
 
+def report_ego(w, label=""):
+    """소음을 빼고 구한 방향을 한 묶음으로 찍습니다."""
+    deg, conf = w["theta"], w["conf"]
+    out = [f"\n  ▶ {label}"] + compass(deg)
+    out.append(f"   방위각 {deg:+7.1f}°  {side_of(deg)}" if conf >= CONF_OK
+               else f"   방위각 불확실 ({deg:+.0f}° 추정)")
+    out.append(f"   신뢰도 {bar(conf, 1.0, 12)} {conf:4.2f}   "
+               f"울음/소음 {w['snr_db']:+.0f}dB   "
+               + ("temi 소음 뺌" if w["learned"] else "** temi 소음을 아직 못 배움 **"))
+    print("\n".join(out))
+
+
 def report(res, label="", cry=None, extra=None):
     deg, conf = res["theta"], res["conf"]
-    ok = conf >= 0.35
+    ok = conf >= CONF_OK
     out = [""]
     out.append(f"  ▶ {label}" if label else "  ▶ 버스트")
     out.extend(compass(deg))
@@ -1273,6 +1291,10 @@ def run_live(args, offsets):
     ring, ring_n, live_t0 = [], 0, time.time()
     was_cry = False
     last_doa = 0.0
+    # temi 가 내는 소리를 울음이 없는 동안 배워 두고 뺍니다
+    ego = EgoNoise(SAMPLE_RATE, D, C_SOUND) if live and not args.no_denoise else None
+    if ego:
+        print("[소음 빼기] 켜짐 — 조용한 동안 temi 소음을 스스로 배웁니다 (약 7초)")
 
     # ── 실시간 화면 ──  UDP 는 한 프로세스만 잡을 수 있어서 여기 안에서 띄웁니다
     web = {"node": None, "ip": "", "mode": "AUTO", "level": [], "ch": [0, 0, 0, 0],
@@ -1282,7 +1304,7 @@ def run_live(args, offsets):
            "live_rx": 0.0, "quiet": False,
            "doa": None, "doahist": [], "map": None,
            "wave": [], "peak": 0.0, "clip": 0.0, "gain": None, "beacon": 0.0,
-           "ag": None,
+           "ag": None, "noise": ego.state() if ego else None,
            # SoundSense 가 내보낼 때 쓰는 값
            "event": None, "calib_ok": bool(offsets) and bool(load_signs()),
            # 모델이 안 올라왔는데 /api/cry 가 멀쩡해 보이면 배포 확인이 못
@@ -1404,6 +1426,11 @@ def run_live(args, offsets):
             if time.time() - last_ag > 0.25:
                 last_ag = time.time()
                 web["ag"] = autogain.state()
+                if ego:
+                    try:
+                        web["noise"] = ego.state()
+                    except Exception as e:      # 화면 표시 때문에 수신이 멈추면 안 됩니다
+                        print(f"\n[소음 빼기] 상태 표시 실패 ({e})")
             # 노트북이 다른 망으로 옮겨가면 뿌릴 주소도 달라집니다
             # (교실 Wi-Fi ↔ 아이폰 핫스팟). 돌리는 중에 바뀌어도 따라가도록
             # 주기적으로 다시 훑습니다 — 재시작할 필요가 없게.
@@ -1461,6 +1488,8 @@ def run_live(args, offsets):
                     web["last_rx"] = time.time()
                     web["quiet"] = bool(flags & 2)
                     autogain.observe(node_gain)
+                    if ego:
+                        ego.set_gain(node_gain)     # 증폭이 바뀌면 다시 배웁니다
                     if _rb:
                         web["level"].append(int(_rb))
                         del web["level"][:-400]
@@ -1514,6 +1543,8 @@ def run_live(args, offsets):
                                       "끊겼습니다 — 옛 소리로 각도를 내지 않습니다")
                                 ring.clear()
                                 ring_n = 0
+                                if ego:
+                                    ego.gap()
                             web["live_rx"] = now_rx        # 원본이 들어온 시각
                             if not ring:
                                 live_t0 = time.time()   # 이번 구간이 시작된 때
@@ -1585,6 +1616,16 @@ def run_live(args, offsets):
                                          round(float(rr["conf"]), 2)])
                                     del web["doahist"][:-150]
 
+                            # 판별에 넣을 소리. 소음 빼기가 켜져 있으면 마이크 4개로
+                            # temi 쪽 소리를 누른 것, 아니면 예전처럼 1번 마이크.
+                            mono = ring[-1][:, 0].astype(np.float64)
+                            if ego:
+                                try:
+                                    mono = ego.feed(ring[-1])
+                                except Exception as e:
+                                    print(f"\n[소음 빼기] 실패해서 끕니다 ({e})")
+                                    ego = None
+                                    web["noise"] = None
                             hit = False
                             # 울음이 **시작되는 순간**에만 한 번 쏩니다.
                             # 시간으로 막으면(쿨다운) 그동안 화면이 멈추고, 길이를
@@ -1592,8 +1633,7 @@ def run_live(args, offsets):
                             # 울음 하나에 정확히 한 번 — 계속 울어도 한 번입니다.
                             if detector is not None:
                                 try:
-                                    for r in detector.push_windows(
-                                            ring[-1][:, 0].astype(np.float64)):
+                                    for r in detector.push_windows(mono):
                                         now_cry = bool(r.get("is_cry"))
                                         if now_cry and not was_cry:
                                             hit = True
@@ -1605,6 +1645,8 @@ def run_live(args, offsets):
                                         # (맥 세션 실측: 5초 울음에 true 0회).
                                         if now_cry:
                                             web["cry_last"] = time.time()
+                                            if ego:
+                                                ego.mark_cry()   # 울음은 소음으로 안 배웁니다
                                         # 판정 전용 화면(/cry)이 보는 값
                                         web["live"] = {
                                             "score": round(float(r.get("score", 0)), 3),
@@ -1635,10 +1677,29 @@ def run_live(args, offsets):
                                       f"즉시 계산 (대기 {t_ms:.0f}ms)")
                                 res, extra = analyze_as_asked(
                                     x, SAMPLE_RATE, offsets, args, 0.0)
+                                sep = None
+                                if ego:
+                                    try:
+                                        sep = ego.locate(x, offsets, (SIGN_X, SIGN_Y))
+                                    except Exception as e:
+                                        print(f"\n[소음 빼기] 방향 계산 실패 ({e})")
                                 if res is not None:
-                                    bad_pol = polarity_check(x, SAMPLE_RATE)
-                                    report(res, time.strftime("%H:%M:%S") + "  흘려듣기",
-                                           True, extra)
+                                    stamp = time.strftime("%H:%M:%S") + "  흘려듣기"
+                                    if sep:
+                                        # 배선 점검도 소음을 뺀 값으로 합니다. 안 그러면
+                                        # temi 소음 때문에 배선 이상이라고 잘못 알립니다.
+                                        bad_pol = polarity_from(sep["pol"])
+                                        res.update(theta=sep["theta"], conf=sep["conf"])
+                                        res["tau"] = {
+                                            k: v - float(offsets.get(f"{k[0]}{k[1]}", 0.0))
+                                            for k, v in sep["tau"].items()}
+                                        report_ego(sep, stamp)
+                                    else:
+                                        bad_pol = polarity_check(x, SAMPLE_RATE)
+                                        if ego:
+                                            # 소음보다 큰 소리가 없었다는 뜻이라 못 믿습니다
+                                            res["conf"] = min(res["conf"], 0.2)
+                                        report(res, stamp, True, extra)
                                     warn_polarity(bad_pol)
                                     web["bad_pol"] = [[i, round(v, 2)] for i, v in bad_pol]
                                     web["burst"] = {
@@ -1687,7 +1748,8 @@ def run_live(args, offsets):
                                         "yamnet": lv.get("yam"),
                                         "theta": round(float(res["theta"]), 1),
                                         "conf": round(float(res["conf"]), 3),
-                                        "width_deg": mp.get("width"),
+                                        "width_deg": (sep["width"] if sep
+                                                      else mp.get("width")),
                                         "impossible": bool(imp),
                                     }
                                     publish(soundsense_snapshot(web, phase=ph))
@@ -1866,6 +1928,8 @@ def main():
                     help=f"자동 조절을 켤 때 먼저 맞출 값 (기본 {AG_START})")
     ap.add_argument("--live", action="store_true",
                     help="게이트를 안 쓰고 계속 들으며 울음이 뜨는 즉시 각도를 냅니다")
+    ap.add_argument("--no-denoise", action="store_true",
+                    help="temi 소음 빼기를 끄고 예전 방식으로 돕니다 (--live)")
     ap.add_argument("--orient-move", type=float, default=8.0, metavar="SEC",
                     help="--orient 단계 사이에 이동할 시간")
     ap.add_argument("--calib-n", type=int, default=5, metavar="N",
