@@ -1472,7 +1472,9 @@ def run_live(args, offsets):
                             web["ch"] = [round(float(np.sqrt((blk[:, k] ** 2).mean())), 1)
                                          for k in range(CHANNELS)]
                     active = (typ == 2) or (flags & 1)
-                    if active:
+                    # 흘려듣기에서는 버스트를 쓰지 않습니다(아래에서 닫지도 않음).
+                    # 모으면 초당 390KB 씩 쌓여 25분쯤 뒤 메모리가 모자라 죽습니다.
+                    if active and not live:
                         if burst is None:
                             burst = Burst(nid)
                         raw = (data[HDR_SIZE:HDR_SIZE + n * CHANNELS * 2]
