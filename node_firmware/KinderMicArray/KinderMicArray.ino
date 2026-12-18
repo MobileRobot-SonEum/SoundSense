@@ -286,7 +286,7 @@ bool quiet = false;               // 로봇이 말하거나 주행 중
  *     TCPTEST <ip> <port>     노드에서 그 주소로 TCP 가 열리는지 시험 (OTA 진단용)
  *     WIFICLR                 저장된 망을 전부 지웁니다
  *     EAP <ssid> <id> <user> <pw>   학교망(HY-WiFi·eduroam). 비번은 마지막에 통째로
- *     EAPM PEAP | TTLS        학교망 방식 (기본 PEAP/MSCHAPv2)
+ *     EAPM PEAP | TTLS | PAP  학교망 방식 (기본 PEAP/MSCHAPv2. PAP 는 TTLS/PAP)
  *     EAPCLEAR                학교망 계정 삭제 — 시연 끝나면 꼭 하세요
  * 망은 3개까지 쌓입니다. 새 망을 넣어도 먼저 쓰던 망은 남고, 부팅할 때마다
  * 스캔해서 그중 잡히는 것에 붙습니다 — 핫스팟과 공유기를 오갈 때 손댈 게 없습니다.
@@ -305,6 +305,7 @@ String cfgServer;
 
 #define EAP_PEAP  0
 #define EAP_TTLS  1
+#define EAP_TTLS_PAP 2             // TTLS 안에서 PAP. PEAP/GTC 는 코어 2.0.17 에 없어서 못 씁니다
 String eapSsid, eapId, eapUser, eapPass;
 int    eapMethod = EAP_PEAP;        // 국내 대학망은 대개 PEAP/MSCHAPv2
 
@@ -387,6 +388,9 @@ static void cfgClearWifi() { cfgCount = 0; cfgSaveWifiAll(); }
 // ⚠️ 학번과 포털 비밀번호가 **NVS 에 평문으로** 들어갑니다. 보드를 주우면
 //    읽을 수 있습니다. 시연이 끝나면 EAPCLEAR 로 지우세요.
 //    시리얼에는 길이만 찍습니다 (NETCFG).
+static const char *eapName() {
+  return eapMethod == EAP_TTLS_PAP ? "TTLS/PAP" : eapMethod == EAP_TTLS ? "TTLS/MSCHAPv2" : "PEAP/MSCHAPv2";
+}
 static void cfgSaveEap() {
   prefs.begin("kinder", false);
   prefs.putString("eap_ssid", eapSsid); prefs.putString("eap_id",   eapId);
@@ -421,7 +425,7 @@ static void cfgPrint() {
   if (eapSsid.length())
     Serial.printf("[설정] 학교망 \"%s\"  id %d자  user %d자  비번 %d자  방식 %s  (EAPCLEAR 로 삭제)\r\n",
                   eapSsid.c_str(), eapId.length(), eapUser.length(), eapPass.length(),
-                  eapMethod == EAP_TTLS ? "TTLS/MSCHAPv2" : "PEAP/MSCHAPv2");
+                  eapName());
   Serial.print("[설정] 보낼곳 "); Serial.print(cfgServer);
   Serial.print(":"); Serial.println(SERVER_PORT);
   Serial.printf("[설정] 보내는 길 %s · WSURL %s · WSKEY %d자\r\n", cfgViaWs ? "WS" : "UDP",
@@ -474,11 +478,35 @@ static void eapConnect() {
   esp_wifi_sta_wpa2_ent_set_password((const unsigned char *)eapPass.c_str(), eapPass.length());
   if (eapMethod == EAP_TTLS)
     esp_wifi_sta_wpa2_ent_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2);
+  else if (eapMethod == EAP_TTLS_PAP)
+    esp_wifi_sta_wpa2_ent_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_PAP);
   esp_err_t e = esp_wifi_sta_wpa2_ent_enable();
   Serial.printf("[WiFi] 학교망 \"%s\" %s 로 접속합니다 (EAP %s)\r\n",
-                eapSsid.c_str(), eapMethod == EAP_TTLS ? "TTLS/MSCHAPv2" : "PEAP/MSCHAPv2",
+                eapSsid.c_str(), eapName(),
                 e == ESP_OK ? "켬" : "켜기 실패");
   WiFi.begin(eapSsid.c_str());        // 비번 없이 — 인증은 EAP 가 합니다
+}
+
+// 마지막으로 끊긴 이유 (esp_wifi_types.h 의 wifi_err_reason_t). 콜백은 다른
+// 태스크에서 불리므로 값만 적어 두고, 찍는 것은 loop() 쪽에서 합니다.
+static volatile uint8_t wifiWhy = 0;
+static void wifiWhyBegin() {
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    if (r != WIFI_REASON_ASSOC_LEAVE) wifiWhy = r;      // 우리가 끊은 것은 뺍니다
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+}
+static void wifiWhyPrint() {
+  uint8_t r = wifiWhy;
+  if (!r) return;
+  wifiWhy = 0;
+  const char *t = r == WIFI_REASON_NO_AP_FOUND ? "망을 찾지 못함"
+                : r == WIFI_REASON_802_1X_AUTH_FAILED ? "학교망 인증 거절 (학번, 비번, 방식)"
+                : r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT ? "비번이 틀린 듯함"
+                : r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_AUTH_EXPIRE ? "인증 실패"
+                : r == WIFI_REASON_BEACON_TIMEOUT ? "신호가 끊김" : "기타";
+  Serial.printf("[WiFi] 못 붙은 이유 %u — %s · 여유 힙 %u B (연속 %u B)\r\n", r, t,
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
 
 static void wifiKick() {
@@ -1802,6 +1830,7 @@ bool connectWiFi() {
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);          // 끊기면 스택이 알아서 다시 붙습니다
   WiFi.persistent(false);
+  wifiWhyBegin();
   wifiKick();                           // 스캔 -> 저장망 중 가장 센 곳
   Serial.print("WiFi 접속");
   uint32_t t0 = millis();
@@ -1816,6 +1845,8 @@ bool connectWiFi() {
     Serial.println("  ping 이 안 가면 AP 가 클라이언트끼리를 막는 것입니다 → USE_SOFTAP 1");
     return true;
   }
+  Serial.println();
+  wifiWhyPrint();
   Serial.println("\n⚠️ Wi-Fi 접속 실패 — 패킷은 안 나가지만 아래 정렬 점검은 그대로 합니다");
   Serial.println("   아이폰 핫스팟이면 「최대 호환성」(2.4GHz)이 켜져 있는지 보세요.");
   Serial.println("   시리얼로 \"WIFI <ssid> <pass>\" 를 보내면 저장되고 바로 다시 붙습니다");
@@ -1877,7 +1908,7 @@ void checkCommand() {
   bool got = false;
 
   // 1) 시리얼 한 줄
-  static char sbuf[64];
+  static char sbuf[192];          // 학교망 계정 한 줄이 들어가게 (64 로는 모자랍니다)
   static int  slen = 0;
   while (Serial.available() > 0) {
     char ch = (char)Serial.read();
@@ -2001,7 +2032,7 @@ void checkCommand() {
   else if (c.startsWith("NETCFG")) {
     cfgPrint();
     Serial.println("       바꾸려면: WIFI <ssid> <pass>  (3개까지 저장) / WIFICLR / SERVER <ip>");
-    Serial.println("       학교망:   EAP <ssid> <id> <user> <pw> / EAPM PEAP|TTLS / EAPCLEAR");
+    Serial.println("       학교망:   EAP <ssid> <id> <user> <pw> / EAPM PEAP|TTLS|PAP / EAPCLEAR");
   }
   else if (c.startsWith("EAPCLEAR")) {
     cfgClearEap();
@@ -2009,12 +2040,13 @@ void checkCommand() {
   }
   else if (c.startsWith("EAPM")) {
     String raw = String(b); raw.toUpperCase();
-    if (raw.indexOf("TTLS") >= 0)      eapMethod = EAP_TTLS;
+    if (raw.indexOf("PAP") >= 0)       eapMethod = EAP_TTLS_PAP;
+    else if (raw.indexOf("TTLS") >= 0) eapMethod = EAP_TTLS;
     else if (raw.indexOf("PEAP") >= 0) eapMethod = EAP_PEAP;
-    else { Serial.println("[설정] 형식: EAPM PEAP  또는  EAPM TTLS"); return; }
+    else { Serial.println("[설정] 형식: EAPM PEAP  또는  EAPM TTLS  또는  EAPM PAP"); return; }
     cfgSaveEap();
     Serial.printf("[설정] 학교망 방식 = %s. 다시 붙여 보려면 WIFI 재시도를 기다리거나 보드를 리셋하세요\r\n",
-                  eapMethod == EAP_TTLS ? "TTLS/MSCHAPv2" : "PEAP/MSCHAPv2");
+                  eapName());
   }
   else if (c.startsWith("EAP ")) {
     // EAP <ssid> <identity> <username> <password>
@@ -2047,7 +2079,7 @@ void checkCommand() {
     cfgSaveEap();
     Serial.printf("[설정] 학교망 저장 — SSID \"%s\"  id %d자  user %d자  비번 %d자  방식 %s\r\n",
                   eapSsid.c_str(), eapId.length(), eapUser.length(), eapPass.length(),
-                  eapMethod == EAP_TTLS ? "TTLS" : "PEAP");
+                  eapName());
     Serial.println("⚠️ 학번과 비밀번호가 NVS 에 평문으로 저장됩니다. 끝나면 EAPCLEAR 로 지우세요");
 #if !USE_SOFTAP
     WiFi.disconnect();
@@ -2282,6 +2314,7 @@ void loop() {
     }
     if (!up && (int32_t)(millis() - wifiNext) >= 0) {
       wifiNext = millis() + 10000;
+      wifiWhyPrint();
       WiFi.disconnect();
       wifiKick();
     }
