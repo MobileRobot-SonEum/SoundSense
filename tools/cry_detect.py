@@ -57,6 +57,14 @@ YAM_KEEP = 3                    # 최근 조각 몇 개의 최댓값을 쓰는�
 # 120→0.332). 조각마다 음량을 맞춰 넣으면 0.668 로 일정해집니다. 마이크 증폭이
 # 모자란 지금 상황에서 이게 검출률을 크게 좌우합니다.
 YAM_RMS = 0.05                  # YAMNet 에 넣기 전 맞출 RMS (0 이면 정규화 안 함)
+# ── 울음 '후보' (느슨한 판정) ─────────────────────────────────────────────
+# is_cry 는 오경보를 줄이는 쪽이라 실제 울음도 자주 놓칩니다. 후보는 반대로,
+# 오탐이 있어도 울음일 수 있는 소리를 빠뜨리지 않는 쪽입니다. 게이트(주기성·F0·
+# 충격음·YAMNet 곱)를 쓰지 않고, 아래 셋 중 하나만 맞으면 후보로 봅니다.
+#   규칙 점수 CAND_RULE 이상 / YAMNet 이 CAND_YAM 이상 / 울음 대역에 에너지가 몰림
+# 후보가 CAND_MIN_SEC 이어지면 cand 가 켜집니다. 현장에서 이 숫자만 만지세요.
+CAND_MIN_RMS, CAND_MIN_SEC = 25.0, 0.12
+CAND_RULE, CAND_YAM, CAND_BAND = 0.30, 0.03, 0.45
 MODEL_HINT = ("[YAMNet 없음] 규칙 기반만 씁니다. 쓰려면 "
               "tfhub.dev/google/yamnet 에서 받아 --model 로 경로를 주세요")
 
@@ -224,7 +232,9 @@ class CryDetector:
         self._e_hist, self._onset_peak, self._onset_age = [], 0.0, 99.0
         self._y16, self._yam_score = np.zeros(0, np.float32), None
         self._yam_hist = []
+        self._cand_run = 0.0
         self._last = {"score": 0.0, "is_cry": False, "f0": 0.0,
+                      "candidate": False, "cand_why": "",
                       "band_ratio": 0.0, "periodicity": 0.0,
                       "reason": "버퍼 채우는 중"}
 
@@ -305,6 +315,19 @@ class CryDetector:
         elif not (F0_SOFT_LO <= f0 <= F0_SOFT_HI):
             raw, reason = raw * GATE_F0, f"F0 {f0:.0f}Hz — 울음 대역 밖"
         score = float(min(1.0, max(0.0, raw)))
+        # 후보는 게이트로 깎이기 전 점수(rule_raw)를 봅니다. 임계값은 위 상수.
+        rule_raw = float(min(1.0, max(0.0, (W_BAND * _ramp(band_ratio, BAND_R0, BAND_R1)
+                          + W_F0 * _f0_score(f0) + W_PER * _ramp(per, PER_R0, PER_R1)))))
+        cand_why = ""
+        if rms >= CAND_MIN_RMS:
+            if self.use_yam and (self._yam_score or 0.0) >= CAND_YAM:
+                cand_why = f"YAMNet {self._yam_score:.2f}"
+            elif rule_raw >= CAND_RULE:
+                cand_why = f"규칙 점수 {rule_raw:.2f}"
+            elif band_ratio >= CAND_BAND:
+                cand_why = f"울음 대역 에너지 {band_ratio:.2f}"
+        self._cand_run = self._cand_run + self.hop_sec if cand_why else 0.0
+        candidate = self._cand_run >= CAND_MIN_SEC
         if self.use_yam:
             # 아직 한 조각도 못 들었으면 0. YAMNet 은 0.975초가 모여야 판정합니다.
             # 그 1초 동안 규칙 점수만으로 통과시키면 웃음이 그대로 새어 나갑니다.
@@ -326,6 +349,7 @@ class CryDetector:
                 f"대역 에너지 비 {band_ratio:.2f} 낮음" if band_ratio < BAND_R1 else
                 f"점수 {score:.2f} < 임계값 {TH_OPEN:.2f}")
         return {"score": score, "is_cry": is_cry, "f0": float(f0),
+                "candidate": candidate, "cand_why": cand_why if candidate else "",
                 "band_ratio": band_ratio, "periodicity": float(per),
                 "reason": reason}
 

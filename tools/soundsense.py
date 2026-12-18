@@ -36,6 +36,7 @@ SERVER = "SoundSense"
 # 울음으로 보지 않으려는 것입니다. 대신 **울음이 그친 것을 그만큼 늦게**
 # 압니다 — end 가 마지막 판정에서 10초 뒤에 나갑니다.
 CRY_HOLD_SEC = 10.0
+CAND_HOLD_SEC = 3.0      # 후보 한 번 보이면 이만큼 true 로 둡니다
 DEFAULT_PORT = 8081
 PING_SEC = 15.0
 
@@ -90,6 +91,9 @@ def snapshot(web, now=None, phase=None):
     # 쪽이 통째로 놓칩니다. 판별 자체는 계속 돕니다 — 내보내는 값만 붙잡습니다.
     cry_last = web.get("cry_last") or 0.0
     crying = bool(cry_last and (now - cry_last) < CRY_HOLD_SEC)
+    # 울음 후보 — 느슨한 판정이라 오탐이 있습니다. crying 이 놓칠 때를 위한 보조 신호.
+    cand_last = web.get("cand_last") or 0.0
+    cry_candidate = bool(cand_last and (now - cand_last) < CAND_HOLD_SEC)
 
     cry = None
     if ev:
@@ -130,6 +134,8 @@ def snapshot(web, now=None, phase=None):
         "server": "SoundSense",
         "now": round(now, 3),
         "crying": crying,
+        "cry_candidate": cry_candidate,
+        "cry_candidate_why": web.get("cand_why") if cry_candidate else None,
         "cry": cry,
         "sensor": {
             # ok 는 **소리가 들어오고 있나** 만 봅니다. 보정을 여기 묶었더니

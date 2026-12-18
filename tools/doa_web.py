@@ -336,6 +336,7 @@ CRY_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
    <tr><td class="dim">대역비 300~1500Hz</td><td id="bd">-</td></tr>
    <tr><td class="dim">기본 주파수 F0</td><td id="f0">-</td></tr>
    <tr><td class="dim">주기성</td><td id="pr">-</td></tr>
+   <tr><td class="dim">울음 후보 <small>(느슨한 판정)</small></td><td id="cd">-</td></tr>
    <tr><td class="dim">상태</td><td id="rs">-</td></tr>
    <tr><td class="dim">UDP</td><td id="rx">-</td></tr>
   </table>
@@ -395,6 +396,9 @@ async function tick(){
  $('f0').textContent = L.f0 ? L.f0+' Hz' : '-';
  $('pr').textContent = L.per.toFixed(2);
  $('rs').textContent = L.reason;
+ const cand = d.cand_last && (d.now-d.cand_last) < 3;
+ $('cd').innerHTML = cand ? '<b style="color:var(--warn,#ffb020)">후보 있음</b> <span class="dim">'+(d.cand_why||'')+'</span>' : '<span class="dim">없음</span>';
+ if(cand && !on){ $('vt').textContent='울음 후보'; $('vt').style.color='var(--warn,#ffb020)'; $('vs').textContent='확정은 아니지만 울음일 수 있는 소리입니다 — '+(d.cand_why||''); }
  draw(d.cryhist||[]);
  $('hits').innerHTML = (d.cryhits&&d.cryhits.length)
   ? d.cryhits.map(h=>`<tr><td>${h.t}</td><td>점수 ${h.score.toFixed(2)}</td></tr>`).join('')

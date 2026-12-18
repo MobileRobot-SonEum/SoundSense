@@ -1647,6 +1647,10 @@ def run_live(args, offsets):
                                             web["cry_last"] = time.time()
                                             if ego:
                                                 ego.mark_cry()   # 울음은 소음으로 안 배웁니다
+                                        # 후보: 느슨한 판정. 오탐 허용.
+                                        if r.get("candidate"):
+                                            web["cand_last"] = time.time()
+                                            web["cand_why"] = r.get("cand_why", "")
                                         # 판정 전용 화면(/cry)이 보는 값
                                         web["live"] = {
                                             "score": round(float(r.get("score", 0)), 3),
@@ -1658,6 +1662,7 @@ def run_live(args, offsets):
                                             "f0": round(float(r.get("f0", 0))),
                                             "per": round(float(r.get("periodicity", 0)), 2),
                                             "reason": r.get("reason", ""),
+                                            "cand": bool(r.get("candidate")),
                                         }
                                         web["cryhist"].append(
                                             round(float(r.get("score", 0)), 3))
