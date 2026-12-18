@@ -501,9 +501,13 @@ def save_calib(samples, path=CALIB_PATH):
         "n_bursts": len(samples),
         "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    # 이미 저장된 방향 부호(x_sign, y_sign)를 지우지 않습니다. 예전에는 통째로 덮어써서
+    # --orient 다음에 --calib 을 하면 부호가 사라졌습니다.
+    merged = load_calib(path) or {}
+    merged.update(data)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    return data
+        json.dump(merged, f, ensure_ascii=False, indent=2)
+    return merged
 
 
 # ───────────────────────── 출력 ─────────────────────────
@@ -739,6 +743,170 @@ def save_wav(path, frames):
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(frames)
+
+
+# 울음이 시작돼도 바로 각도를 내지 않고, 울음이 이만큼 이어지는 동안 모은 방향 표본으로
+# 정확한 각도를 내서 한 번 보냅니다(앱이 처음 받은 각도만 쓰기 때문입니다). 0 이면 예전처럼
+# 울음이 시작되는 순간 바로 보냅니다.
+SETTLE_SEC = float(os.environ.get("SS_SETTLE", "10"))
+# 보정값(오프셋)이 없어도 API 의 calibrated 를 true 로 내보냅니다 (사용자 결정, 2026-12-18).
+# 라이다가 도는 중에 잰 오프셋이 오히려 방향을 망가뜨려서 오프셋 없이 쓰기로 했습니다.
+FORCE_CALIBRATED = os.environ.get("SS_FORCE_CALIBRATED", "") == "1"
+SETTLE_EVERY = 1.0       # 울고 있는 동안 이 간격(초)으로 방향 표본을 냅니다
+SETTLE_MIN_N = 3         # 표본이 이보다 적으면 각도를 내지 않습니다
+SETTLE_CONF = 0.5        # 이보다 품질이 낮은 표본은 뺍니다 (라이다 잔여물은 대개 0.0~0.4)
+# 좋은 표본이 전체의 절반은 넘어야 각도를 냅니다. 라이다 잔여물도 가끔 0.6 까지 튀지만
+# 10개 중 3개 정도라 여기서 걸러집니다 (12/18 녹음: 맞는 소리는 9~11개 중 9~11개).
+SETTLE_MIN_FRAC = 0.5
+SETTLE_END_GAP = 4.0     # 확정 전에 울음이 이만큼 끊기면 그 울음은 끝난 것으로 봅니다
+REC_MAX_SEC = 1200       # 한 번에 이보다 길게는 안 받습니다 (1분 23MB → 최대 약 460MB)
+REPLAY_NODE = 99         # 저장한 녹음을 되틀 때 패킷에 싣는 노드 번호
+
+
+class StreamRecorder:
+    """웹에서 누르면 4채널 원본을 WAV 로 받아 적습니다 (start/stop).
+
+    저장한 파일은 서버 안에서 다시 틀어(replay) 같은 경로로 분석할 수 있습니다.
+    헤더를 1초마다 고쳐 쓰므로 컨테이너가 갑자기 꺼져도 파일이 열립니다.
+    """
+
+    def __init__(self, folder):
+        self.folder, self.f, self.n, self.t_patch = folder, None, 0, 0.0
+        self.path, self.label, self.t0, self.target = None, "", 0.0, 0.0
+        self.filled = 0
+        os.makedirs(folder, exist_ok=True)
+
+    @property
+    def armed(self):
+        return self.f is not None
+
+    def sec(self):
+        return self.n / float(SAMPLE_RATE * CHANNELS * 2)
+
+    def start(self, label="", target=0.0):
+        if self.f is not None:
+            self.stop()
+        safe = "".join(ch for ch in label.strip().replace(" ", "_")
+                       if ch not in '\\/:*?"<>|')[:40]
+        name = "rec_" + time.strftime("%Y%m%d_%H%M%S") + (f"_{safe}" if safe else "") + ".wav"
+        self.path = os.path.join(self.folder, name)
+        self.f, self.n = open(self.path, "wb"), 0
+        self.label, self.t0, self.target = label.strip(), time.time(), float(target)
+        self.filled = 0
+        self.marks = []
+        self.f.write(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " +
+                     struct.pack("<IHHIIHH", 16, 1, CHANNELS, SAMPLE_RATE,
+                                 SAMPLE_RATE * CHANNELS * 2, CHANNELS * 2, 16) +
+                     b"data" + struct.pack("<I", 0))
+        print(f"\n[녹음 시작] {self.path}")
+
+    def _patch(self):
+        pos = self.f.tell()
+        self.f.seek(4)
+        self.f.write(struct.pack("<I", 36 + self.n))
+        self.f.seek(40)
+        self.f.write(struct.pack("<I", self.n))
+        self.f.seek(pos)
+        self.f.flush()
+        self.t_patch = time.time()
+
+    def stop(self, extra=None):
+        """멈추고 옆에 .json 으로 메모를 남깁니다. 반환: 메모 dict"""
+        if self.f is None:
+            return None
+        self._patch()
+        self.f.close()
+        self.f = None
+        meta = {"file": os.path.basename(self.path), "label": self.label,
+                "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t0)),
+                "seconds": round(self.sec(), 2), "fs": SAMPLE_RATE, "channels": CHANNELS,
+                "filled_seconds": round(self.filled / float(SAMPLE_RATE * CHANNELS * 2), 2),
+                "marks": list(getattr(self, "marks", []))}
+        meta.update(extra or {})
+        try:
+            with open(self.path[:-4] + ".json", "w", encoding="utf-8") as g:
+                json.dump(meta, g, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        print(f"\n[녹음 끝] {self.path}  {meta['seconds']}초")
+        return meta
+
+    def write(self, blk, miss=0):
+        """miss: 이 블록 바로 앞에서 빠진 프레임 수. 그만큼 0 으로 채워 시간축을 지킵니다
+        (안 채우면 파일의 1초가 실제 1초보다 짧아져 녹음 시간이 느리게 흐릅니다)."""
+        if self.f is None:
+            return
+        if 0 < miss <= SAMPLE_RATE:
+            fill = np.zeros((miss, CHANNELS), "<i2")
+            self.f.write(fill.tobytes())
+            self.n += fill.nbytes
+            self.filled += fill.nbytes
+        data = np.asarray(blk, dtype="<i2").tobytes()
+        self.f.write(data)
+        self.n += len(data)
+        if time.time() - self.t_patch > 1.0:
+            self._patch()
+
+    def status(self):
+        on = self.f is not None
+        return {"on": on, "file": os.path.basename(self.path) if self.path and on else None,
+                "label": self.label if on else "", "sec": round(self.sec(), 1) if on else 0.0,
+                "wall": round(time.time() - self.t0, 1) if on else 0.0,
+                "marks": len(getattr(self, "marks", [])) if on else 0,
+                "target": self.target if on else 0.0}
+
+
+def find_onset(x, fs=SAMPLE_RATE, frame=0.02):
+    """링(최근 몇 초)의 끝에서 거슬러 올라가, 지금 이어지는 큰 소리가 시작된 곳(초)을 찾습니다.
+    울음 판정(YAMNet)은 소리가 나고 약 1초 뒤에 나오므로 실제 시작은 그보다 앞입니다."""
+    x = np.asarray(x, dtype=np.float64)
+    hop = max(1, int(frame * fs))
+    n = len(x) // hop
+    if n < 5:
+        return None
+    e = np.sqrt((x[:n * hop].reshape(n, hop, -1) ** 2).mean(axis=(1, 2)))
+    floor = float(np.percentile(e, 20)) + 1e-9
+    loud = e > floor * 3.0
+    i = n - 1
+    while i >= 0 and not loud[i]:          # 끝의 조용한 틈은 건너뜁니다
+        i -= 1
+    if i < 0:
+        return None
+    gap = 0
+    j = i
+    while j >= 0 and gap < int(0.3 / frame):   # 0.3초 넘게 조용하면 거기가 시작 전입니다
+        gap = 0 if loud[j] else gap + 1
+        j -= 1
+    return round((j + 1 + gap) * hop / float(fs), 3)
+
+
+def list_recordings(folder, limit=40):
+    """저장된 녹음 목록 (새것부터). 길이는 파일 크기로 셉니다."""
+    out = []
+    try:
+        names = [n for n in os.listdir(folder) if n.lower().endswith(".wav")]
+    except OSError:
+        return out
+    for n in names:
+        fp = os.path.join(folder, n)
+        try:
+            st = os.stat(fp)
+        except OSError:
+            continue
+        meta = {}
+        try:
+            with open(fp[:-4] + ".json", encoding="utf-8") as g:
+                meta = json.load(g)
+        except (OSError, ValueError):
+            pass
+        out.append({"file": n, "label": meta.get("label", ""),
+                    "marks": len(meta.get("marks") or []),
+                    "started": meta.get("started") or time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                    "sec": round(max(0, st.st_size - 44) / float(SAMPLE_RATE * CHANNELS * 2), 1),
+                    "mb": round(st.st_size / 1e6, 1), "mtime": st.st_mtime})
+    out.sort(key=lambda r: -r["mtime"])
+    return out[:limit]
 
 
 def load_wav(path):
@@ -1257,6 +1425,10 @@ def run_live(args, offsets):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.bind(("0.0.0.0", args.port))
     sock.settimeout(0.2)
+    try:                                   # 처리가 잠깐 늦어도 패킷이 버려지지 않게
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+    except OSError:
+        pass
     # 윈도우에서 노드 명령(5006)을 보냈는데 받는 쪽이 없으면 ICMP 가 되돌아오고,
     # 그 다음 recvfrom 이 WinError 10054 로 죽습니다. 수신 루프가 통째로 멈춰서
     # 화면이 '멈춘 것처럼' 보입니다 — 실제로 한 번 당했습니다.
@@ -1293,6 +1465,15 @@ def run_live(args, offsets):
     last_doa = 0.0
     # temi 가 내는 소리를 울음이 없는 동안 배워 두고 뺍니다
     ego = EgoNoise(SAMPLE_RATE, D, C_SOUND) if live and not args.no_denoise else None
+    rec = StreamRecorder(args.rec) if (live and args.rec) else None
+    if rec:
+        print(f"[녹음] 쓸 수 있음 — 웹 /rec 에서 시작/중지. 저장 위치 {args.rec} (1분 약 23MB)")
+    net = {"rx": 0, "lost": 0, "gaps": 0, "gaps_lost": 0, "max_gap_ms": 0,
+           "stalls": 0, "max_proc_ms": 0, "since": time.time(),
+           "holes": 0, "hole_ms": 0.0, "audio_ms": 0.0}
+    net_seq = {}          # 노드별 마지막 seq 와 도착 시각
+    rp_ctl = {"stop": False, "thread": None}
+    src_prev = [False]    # 직전 패킷이 재생분이었나
     if ego:
         print("[소음 빼기] 켜짐 — 조용한 동안 temi 소음을 스스로 배웁니다 (약 7초)")
 
@@ -1306,7 +1487,13 @@ def run_live(args, offsets):
            "wave": [], "peak": 0.0, "clip": 0.0, "gain": None, "beacon": 0.0,
            "ag": None, "noise": ego.state() if ego else None,
            # SoundSense 가 내보낼 때 쓰는 값
-           "event": None, "calib_ok": bool(offsets) and bool(load_signs()),
+           "event": None, "calib_ok": FORCE_CALIBRATED or (bool(offsets) and bool(load_signs())),
+           "cal": None, "signs": [SIGN_X, SIGN_Y],
+           "rec": None, "recs": [], "replay": None, "net": None,
+           # 방위각 화면의 소음 빼기. 기본으로 켭니다 — 더 정확하고(12/18 녹음), 끈 상태의
+           # 일반 계산+지도가 무거워 울음이 잡히면 수신이 밀렸습니다. SS_DENOISE_DOA=0 이면 끕니다.
+           "denoise": os.environ.get("SS_DENOISE_DOA", "1") != "0", "doa_note": "",
+           "signs_ok": bool((load_calib() or {}).get("x_sign") is not None),
            # 모델이 안 올라왔는데 /api/cry 가 멀쩡해 보이면 배포 확인이 못
            # 잡습니다. 규칙만 남으면 웃음소리를 울음으로 보니까요.
            "model": model_kind, "model_err": model_err,
@@ -1329,6 +1516,513 @@ def run_live(args, offsets):
         except Exception as e:
             print(f"[SoundSense] 못 띄웠습니다 ({e}) — 측정은 계속합니다")
 
+    # ── 방향 계산 (별도 스레드) ──
+    # 방향 계산은 무겁다. 수신 루프에서 하면 그 시간 동안 오디오 수신과 화면 갱신이
+    # 같이 멈춘다. 그래서 일꾼 스레드 둘에 맡긴다. 하나는 울음 계산, 하나는 라이브
+    # 방위각이다. 라이브 방위각은 이전 계산이 안 끝났으면 건너뛴다(쌓이지 않게).
+    from concurrent.futures import ThreadPoolExecutor
+    import traceback
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="doa")
+    live_job = [None]
+
+    def cry_job(x, dur, ego_now, nid, ep=None):
+        try:
+            if ep is not None and ego_now is not None and ego_now.ready:
+                # 방향을 모으는 중이고 소음 학습이 끝났으면, 쓰는 값인 '소음 뺀 계산'(약 50ms)만
+                # 합니다. 예전에는 일반 계산 두 번과 극성 검사(약 600ms)까지 1초마다 해서
+                # 수신이 밀리고 버퍼가 넘쳐 패킷을 버렸습니다.
+                try:
+                    sep = ego_now.locate(x, offsets, (SIGN_X, SIGN_Y))
+                except Exception as e:
+                    print(f"\n[소음 빼기] 방향 계산 실패 ({e})")
+                    sep = None
+                if sep is not None:
+                    ep["samples"].append({"t": time.time(), "theta": float(sep["theta"]),
+                                          "conf": float(sep["quality"]), "width": sep["width"],
+                                          "imp": False, "pol": False})
+                    print(f"\n[방향 표본] {sep['theta']:+.1f}°  품질 {sep['quality']:.2f}  "
+                          f"폭 {sep['width']:.0f}°  ({len(ep['samples'])}번째)")
+                return                  # 소음보다 큰 소리가 없으면 표본을 안 남깁니다
+            res, extra = analyze_as_asked(
+                x, SAMPLE_RATE, offsets, args, 0.0)
+            sep = None
+            if ego_now:
+                try:
+                    sep = ego_now.locate(x, offsets, (SIGN_X, SIGN_Y))
+                except Exception as e:
+                    print(f"\n[소음 빼기] 방향 계산 실패 ({e})")
+            if res is not None:
+                stamp = time.strftime("%H:%M:%S") + "  흘려듣기"
+                if sep:
+                    # 방위각 화면(일반 계산)과 소음 뺀 계산이 다르게 나오는 일이 있어
+                    # 둘을 나란히 찍습니다. 쓰는 것은 소음 뺀 쪽입니다.
+                    gap = abs((res["theta"] - sep["theta"] + 180) % 360 - 180)
+                    print(f"\n[방향 비교] 일반 {res['theta']:+.1f}° (신뢰 {res['conf']:.2f})"
+                          f"  /  소음 뺀 {sep['theta']:+.1f}° (신뢰 {sep['conf']:.2f})"
+                          f"  차이 {gap:.0f}°" + ("  ⚠ 크게 다름" if gap > 60 else ""))
+                    # 배선 점검도 소음을 뺀 값으로 합니다. 안 그러면
+                    # temi 소음 때문에 배선 이상이라고 잘못 알립니다.
+                    bad_pol = polarity_from(sep["pol"])
+                    res.update(theta=sep["theta"], conf=sep["conf"])
+                    res["tau"] = {
+                        k: v - float(offsets.get(f"{k[0]}{k[1]}", 0.0))
+                        for k, v in sep["tau"].items()}
+                    report_ego(sep, stamp)
+                else:
+                    bad_pol = polarity_check(x, SAMPLE_RATE)
+                    if ego_now:
+                        # 소음보다 큰 소리가 없었다는 뜻이라 못 믿습니다
+                        res["conf"] = min(res["conf"], 0.2)
+                    report(res, stamp, True, extra)
+                warn_polarity(bad_pol)
+                web["bad_pol"] = [[i, round(v, 2)] for i, v in bad_pol]
+                web["burst"] = {
+                    "t": time.strftime("%H:%M:%S"),
+                    "dur": round(dur, 2),
+                    "cry": True, "has_angle": True,
+                    "theta": round(float(res["theta"]), 1),
+                    "turn_by": round(TURN_SIGN * float(res["theta"]), 1),
+                    "conf": round(float(res["conf"]), 2),
+                    "side": side_of(res["theta"]),
+                    "onsets": int(res.get("nwin", -1)),
+                    "tau": {f"{i + 1}{j + 1}": round(float(v), 2)
+                            for (i, j), v in res["tau"].items()},
+                    "sent": bool(args.post and not bad_pol),
+                    "why": "배선 이상" if bad_pol else "",
+                }
+                imp = tau_impossible(res)
+                warn_impossible(imp)
+                if imp:
+                    print("   [전송 보류] 불가능한 시간차")
+                elif args.post:
+                    post_async(args.post, res, nid, True)
+
+                if ep is not None:
+                    # 모으는 중 — 알리지 않고 표본만 남깁니다. 확정은 ep_tick 이 합니다.
+                    th_, cf_, wd_ = ((sep["theta"], sep["quality"], sep["width"]) if sep
+                                     else (res["theta"], res["conf"], (web.get("map") or {}).get("width")))
+                    ep["samples"].append({"t": time.time(), "theta": float(th_),
+                                          "conf": float(cf_), "width": wd_,
+                                          "imp": bool(imp), "pol": bool(bad_pol)})
+                    return
+                # ── SoundSense 로 알립니다 ──
+                # 막지 않습니다. 배선이 이상하면 각도 대신
+                # warn 에 hardware 를 실어 보내고, 쓸지 말지는
+                # 받는 쪽이 정합니다. 우리는 판단하지 않습니다.
+                t_now = time.time()
+                lv = web.get("live") or {}
+                mp = web.get("map") or {}
+                # 아직 안 끝난 울음이 있으면 **그걸 갱신**합니다.
+                # 새로 만들면 한 번 우는 동안 event_id 가 여러
+                # 개로 쪼개져서, 받는 쪽이 알림을 여러 번 띄웁니다
+                # (맥 세션 실측: 5초 울음이 39.6도와 39.9도
+                #  두 건으로 나뉨). 이어지는 동안은 track 입니다.
+                prev = web.get("event")
+                cont = bool(prev and prev.get("phase") != "end")
+                ph = "track" if cont else "final"
+                web["event"] = {
+                    "event_id": (prev["event_id"] if cont
+                                 else f"cry_{int(t_now)}_{nid}"),
+                    "phase": ph,
+                    "started": prev["started"] if cont else t_now,
+                    "updated": t_now,
+                    "score": lv.get("score"),
+                    "yamnet": lv.get("yam"),
+                    "theta": round(float(res["theta"]), 1),
+                    "conf": round(float(res["conf"]), 3),
+                    "width_deg": (sep["width"] if sep
+                                  else mp.get("width")),
+                    "impossible": bool(imp),
+                }
+                publish(soundsense_snapshot(web, phase=ph))
+        except Exception:
+            print("\n[울음 방향 계산 실패]\n" + traceback.format_exc())
+
+    # ── 웹에서 하는 보정 ──
+    # 대시보드(/calib)에서 단추를 누르고 박수를 치면, 라이브 방위각 계산(live_doa)이 낸
+    # 지연을 모아 방향 부호와 버스 오프셋을 정합니다. 결과는 '적용' 을 눌러야
+    # doa_calib.json 에 저장되고 서버를 끄지 않고 바로 쓰입니다.
+    CAL_NEED = 15            # 단계마다 모을 표본 수
+    CAL_MIN_PEAK = 1500.0    # 이보다 작은 소리는 표본으로 안 칩니다 (만점 32768)
+    CAL_MIN_SHARP = 2.0      # 피크가 이만큼 또렷해야 표본으로 칩니다
+    cal_buf = []
+    cal_off = []             # 오프셋 단계에서 모은 표본(적용할 때까지 보관)
+
+    # ── 울음 방향 확정 (SETTLE_SEC) ──
+    # 울음이 시작되면 에피소드를 열고, 울고 있는 동안 SETTLE_EVERY 마다 방향 표본을
+    # 모읍니다. SETTLE_SEC 가 지나면(또는 그 전에 울음이 끝나면) 표본을 합쳐 각도를
+    # 한 번 확정해 final 로 보내고, 그 뒤에는 track 으로 갱신합니다.
+    ep_box = [None]
+
+    def settle_pick(samples):
+        """표본들에서 각도 하나를 고릅니다.
+        각도: 원형 중앙값(다른 표본들과의 각도 차 합이 가장 작은 표본). 튀는 값에 강합니다.
+        신뢰도: 표본 신뢰도의 중앙값 × 일관성(R, 방향이 한곳에 모인 정도)."""
+        good = [q for q in samples if q["conf"] >= SETTLE_CONF and not q["imp"]]
+        if len(good) < max(SETTLE_MIN_N, SETTLE_MIN_FRAC * len(samples)):
+            return None
+
+        def dist(a, b):
+            return abs((a - b + 180.0) % 360.0 - 180.0)
+
+        def cmedian(items):
+            return min((q["theta"] for q in items),
+                       key=lambda t: sum(dist(t, q["theta"]) for q in items))
+        th = cmedian(good)
+        keep = [q for q in good if dist(q["theta"], th) <= 60.0]
+        if len(keep) >= SETTLE_MIN_N:
+            good = keep
+            th = cmedian(good)
+        a_ = np.radians([q["theta"] for q in good])
+        R = float(math.hypot(np.sin(a_).mean(), np.cos(a_).mean()))
+        conf = float(np.median([q["conf"] for q in good])) * R
+        ws = [q["width"] for q in good if q.get("width") is not None]
+        return {"theta": float(th), "conf": float(np.clip(conf, 0.0, 1.0)),
+                "width": float(np.median(ws)) if ws else None,
+                "n": len(good), "all": len(samples),
+                "imp": all(q["imp"] for q in samples)}
+
+    def ep_publish(ep, pick, phase):
+        now = time.time()
+        lv = web.get("live") or {}
+        web["event"] = {
+            "event_id": f"cry_{int(ep['t0'])}_{ep['nid']}", "phase": phase,
+            "started": ep["t0"], "updated": now,
+            "score": lv.get("score"), "yamnet": lv.get("yam"),
+            "theta": round(pick["theta"], 1), "conf": round(pick["conf"], 3),
+            "width_deg": pick["width"], "impossible": bool(pick["imp"]),
+        }
+        ep["pub"], ep["pub_t"] = True, now
+        web["ep_pending"] = False
+        if phase == "final" and rec is not None and rec.armed:
+            rec.marks.append({"kind": "방향 확정", "at": round(rec.sec(), 2),
+                              "theta": round(pick["theta"], 1), "conf": round(pick["conf"], 3)})
+        publish(soundsense_snapshot(web, phase=phase))
+        print(f"\n[울음 각도 확정] {phase}  {pick['theta']:+.1f}°  신뢰 {pick['conf']:.2f}  "
+              f"(표본 {pick['n']}/{pick['all']}개, {now - ep['t0']:.1f}초)")
+
+    def ep_tick():
+        """0.25초마다. 확정할 때가 됐는지 봅니다."""
+        ep = ep_box[0]
+        if ep is None:
+            web["ep_pending"] = False
+            return
+        now = time.time()
+        last = web.get("cry_last") or 0.0
+        if not ep["pub"]:
+            web["ep_pending"] = True
+            pick = settle_pick(ep["samples"])
+            over = (now - last) >= SETTLE_END_GAP
+            if pick and ((now - ep["t0"]) >= SETTLE_SEC or over):
+                ep_publish(ep, pick, "final")
+            elif over:
+                print(f"\n[울음 취소] 표본이 모자라 각도를 못 냈습니다 ({len(ep['samples'])}개)")
+                ep_box[0] = None
+                web["ep_pending"] = False
+        else:
+            ev = web.get("event")
+            if ev and ev.get("phase") == "end":
+                ep_box[0] = None                        # 울음이 끝났습니다
+            elif now - ep["pub_t"] >= 1.0 and ep["samples"] and ep["samples"][-1]["t"] > ep["pub_t"]:
+                pick = settle_pick(ep["samples"])
+                if pick:
+                    ep_publish(ep, pick, "track")
+
+    # ── 웹에서 녹음/재생 ──
+    rec_log = []
+
+    def rec_cmd(raw):
+        """REC START <초> <이름> / REC STOP / PLAY <파일> / PLAY STOP"""
+        p = raw.strip().split(None, 3)
+        head = p[0].upper() if p else ""
+        act = p[1].upper() if len(p) > 1 else ""
+        if head == "REC" and rec is not None:
+            if act == "START":
+                if web.get("replay"):
+                    return
+                try:
+                    target = max(0.0, min(float(p[2]), REC_MAX_SEC)) if len(p) > 2 else 0.0
+                except ValueError:
+                    target = 0.0
+                rec.net0 = dict(web.get("net") or {})
+                rec.start(p[3] if len(p) > 3 else "", target or REC_MAX_SEC)
+            elif act == "STOP" and rec.armed:
+                n1, n0 = dict(web.get("net") or {}), getattr(rec, "net0", {}) or {}
+                net_now = {k: round(n1.get(k, 0) - n0.get(k, 0), 1)
+                           for k in ("rx", "lost", "holes", "hole_ms", "audio_ms", "stalls")}
+                meta = rec.stop({"wall_seconds": round(time.time() - rec.t0, 1),
+                                 "align_ok": web.get("align_ok"),
+                                 "net": net_now, "gain_shift": web.get("gain"),
+                                 "signs": [SIGN_X, SIGN_Y], "offsets": dict(offsets)})
+                if meta:
+                    rec_log.insert(0, {"t": time.strftime("%H:%M:%S"),
+                                       "file": meta["file"], "sec": meta["seconds"]})
+                    del rec_log[8:]
+        elif head == "PLAY" and rec is not None:
+            if act == "STOP":
+                rp_ctl["stop"] = True
+                return
+            name = os.path.basename(p[1]) if len(p) > 1 else ""
+            path = os.path.join(args.rec, name)
+            if not (name.lower().endswith(".wav") and os.path.isfile(path)):
+                return
+            if rec.armed or web.get("replay"):
+                return
+            try:
+                start_at = float(p[2]) if len(p) > 2 else 0.0
+            except ValueError:
+                start_at = 0.0
+            rp_ctl["stop"] = False
+            th = threading.Thread(target=replay_run, args=(path, start_at), daemon=True)
+            rp_ctl["thread"] = th
+            web["replay"] = {"file": name, "sec": 0.0, "total": 0.0, "state": "열는 중"}
+            th.start()
+
+    def replay_run(path, start_at):
+        """저장한 4채널 녹음을 노드 번호 99 의 UDP 패킷으로 자기 자신에게 쏩니다.
+        실제 노드와 같은 경로(수신 → 흘려듣기 → 울음 판별 → 방향)를 그대로 지납니다."""
+        FR = 128
+        try:
+            with wave.open(path, "rb") as w:
+                if w.getnchannels() != CHANNELS or w.getsampwidth() != 2 \
+                        or w.getframerate() != SAMPLE_RATE:
+                    web["replay"] = {"file": os.path.basename(path), "sec": 0.0, "total": 0.0,
+                                     "state": "48kHz 4채널 16비트 파일만 됩니다"}
+                    time.sleep(3.0)
+                    web["replay"] = None
+                    return
+                total = w.getnframes() / float(SAMPLE_RATE)
+                w.setpos(min(int(start_at * SAMPLE_RATE), w.getnframes()))
+                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                seq, t0 = 0, time.perf_counter()
+                web["replay"] = {"file": os.path.basename(path), "sec": start_at,
+                                 "total": round(total, 1), "state": "재생 중"}
+                while not rp_ctl["stop"]:
+                    raw = w.readframes(FR)
+                    if len(raw) < FR * CHANNELS * 2:
+                        break
+                    a = np.frombuffer(raw, "<i2").reshape(-1, CHANNELS)
+                    rb = int(np.sqrt(np.mean(a[:, 0].astype(np.float64) ** 2)))
+                    tx.sendto(HDR.pack(b"KA", REPLAY_NODE, 2, seq, int((time.perf_counter() - t0) * 1e6),
+                                       FR, rb, rb, 1, 0) + raw, ("127.0.0.1", args.port))
+                    seq += 1
+                    # 5ms 이상 앞서면 그만큼 잡니다. 패킷마다 0.5ms 씩 깨어나면 파이썬 잠금(GIL)을
+                    # 초당 2000번 빼앗아 수신 루프가 밀립니다.
+                    ahead = seq * FR / float(SAMPLE_RATE) - (time.perf_counter() - t0)
+                    if ahead > 0.005:
+                        time.sleep(ahead - 0.002)
+                    if seq % 100 == 0:
+                        web["replay"]["sec"] = round(start_at + seq * FR / float(SAMPLE_RATE), 1)
+                tx.close()
+        except Exception as e:
+            print(f"\n[재생 실패] {e}")
+        finally:
+            time.sleep(1.0)          # 꼬리에 남은 소리가 분석되도록 잠깐 둡니다
+            web["replay"] = None
+
+    def cal_state():
+        if web.get("cal") is None:
+            web["cal"] = {"step": None, "n": 0, "need": CAL_NEED, "msg": "",
+                          "res": {}, "applied": None}
+        return web["cal"]
+
+    def cal_circ(angles):
+        """각도 목록의 원형 평균(°)과 흩어짐(°). ±180 근처에서도 안 틀립니다."""
+        a = np.radians(np.asarray(angles, dtype=np.float64))
+        sx, cx = float(np.sin(a).mean()), float(np.cos(a).mean())
+        R = math.hypot(sx, cx)
+        sd = math.degrees(math.sqrt(-2.0 * math.log(max(R, 1e-6))))
+        return math.degrees(math.atan2(sx, cx)), sd
+
+    def cal_feed(xs, rr):
+        """live_doa 가 계산할 때마다 부릅니다. 보정 중일 때만 표본을 모읍니다."""
+        cs = web.get("cal")
+        if not cs or not cs.get("step"):
+            return
+        step = cs["step"]
+        if float(np.abs(xs).max()) < CAL_MIN_PEAK:
+            cs["msg"] = "소리가 너무 작습니다 — 더 크게, 어레이 가까이에서"
+            return
+        if step == "offset":
+            r2 = analyze(xs, SAMPLE_RATE, {}, True, "full", args.mask, 0.0)
+            if r2 is None or float(np.mean(list(r2["sharp"].values()))) < CAL_MIN_SHARP:
+                cs["msg"] = "소리가 흐립니다 — 박수처럼 또렷한 소리로"
+                return
+            cal_buf.append({k: float(r2["tau"][k]) for k in CROSS_BUS})
+        else:
+            if rr.get("den"):
+                blurry = rr["conf"] < 0.25          # 소음 뺀 계산은 그 신뢰도로 거릅니다
+            else:
+                blurry = float(np.mean(list(rr["sharp"].values()))) < CAL_MIN_SHARP
+            if blurry:
+                cs["msg"] = "소리가 흐립니다 — 박수처럼 또렷한 소리로"
+                return
+            ys = cs["res"].get("y_sign", 1.0) if step == "right" else 1.0
+            cal_buf.append(math.degrees(math.atan2(rr["tau_x"], -ys * rr["tau_y"])))
+        cs["n"], cs["msg"] = len(cal_buf), "측정 중 — 계속 소리를 내세요"
+        if len(cal_buf) < CAL_NEED:
+            return
+        res = cs["res"]
+        if step == "offset":
+            theory = -D / C_SOUND * SAMPLE_RATE
+            per = {f"{i}{j}": float(np.median([s[(i, j)] for s in cal_buf])) - theory
+                   for (i, j) in CROSS_BUS}
+            res["offsets"] = per
+            res["bus_offset"] = float(np.median(list(per.values())))
+            cal_off[:] = list(cal_buf)
+            cs["msg"] = "오프셋 측정 완료 — 아래 '적용' 을 누르세요"
+        else:
+            med, sd = cal_circ(cal_buf)
+            if step == "front":
+                res.update(front_med=med, front_sd=sd, y_sign=1.0 if abs(med) < 90 else -1.0)
+                cs["msg"] = "정면 측정 완료 — 이어서 '오른쪽에서 측정'"
+            else:
+                res.update(right_med=med, right_sd=sd, x_sign=1.0 if med > 0 else -1.0)
+                cs["msg"] = "오른쪽 측정 완료 — 아래 '적용' 을 누르세요"
+        cal_buf.clear()
+        cs["step"] = None
+
+    def cal_cmd(c):
+        """대시보드 명령: CAL START FRONT|RIGHT|OFFSET, CAL CANCEL, CAL CLEAR, CAL APPLY"""
+        cs = cal_state()
+        p = c.split()
+        act = p[1] if len(p) > 1 else ""
+        res = cs["res"]
+        if act == "START" and len(p) > 2:
+            st = p[2].lower()
+            have_signs = ("x_sign" in (load_calib() or {})) or ("x_sign" in res)
+            if st == "right" and "y_sign" not in res:
+                cs["msg"] = "정면 측정을 먼저 하세요"
+                return
+            if st == "offset" and not have_signs:
+                cs["msg"] = "방향 부호(정면·오른쪽)를 먼저 정하고 적용하세요 — 안 하면 오프셋이 틀리게 저장됩니다"
+                return
+            if st in ("front", "right", "offset"):
+                cal_buf.clear()
+                cs.update(step=st, n=0, msg="측정 시작 — 박수를 치세요")
+        elif act == "CANCEL":
+            cal_buf.clear()
+            cs.update(step=None, n=0, msg="취소했습니다")
+        elif act == "CLEAR":
+            cal_buf.clear()
+            cal_off.clear()
+            cs.update(step=None, n=0, msg="측정 결과를 버렸습니다")
+            res.clear()
+        elif act == "APPLY":
+            have_dir = "x_sign" in res and "y_sign" in res
+            have_off = bool(cal_off) and "offsets" in res
+            if not have_dir and not have_off:
+                cs["msg"] = "적용할 측정 결과가 없습니다 (정면+오른쪽, 또는 오프셋을 먼저 측정)"
+                return
+            try:
+                if have_dir:
+                    save_signs(res["x_sign"], res["y_sign"])
+                if have_off:
+                    data = save_calib(list(cal_off))
+                    offsets.clear()
+                    offsets.update(data["offsets"])
+                signs_ok = load_signs()           # 파일에서 다시 읽어 전역에 싣습니다
+                web["signs"] = [SIGN_X, SIGN_Y]
+                web["signs_ok"] = bool(signs_ok)
+                web["calib_ok"] = FORCE_CALIBRATED or (bool(offsets) and bool(signs_ok))
+                what = ("방향 부호" if have_dir else "") + (" + " if have_dir and have_off else "") \
+                    + ("버스 오프셋" if have_off else "")
+                cs.update(step=None, n=0, applied=time.strftime("%H:%M:%S"),
+                          msg=f"적용했습니다 ({what}) — 서버를 끄지 않고 바로 쓰입니다")
+                res.clear()
+                cal_off.clear()
+                print(f"\n[보정 적용] {what}  x_sign {SIGN_X:+.0f} y_sign {SIGN_Y:+.0f}  "
+                      f"오프셋 {'있음' if offsets else '없음'}")
+            except OSError as e:
+                cs["msg"] = f"저장하지 못했습니다: {e}"
+
+    def live_doa(xs):
+        try:
+            # 소음 빼기 중에는 일반 계산(약 80~90ms)과 지도(약 60ms)를 건너뜁니다. 화면은 소음 뺀
+            # 값만 보여 주므로 안 쓰는 계산입니다. 이걸 같이 돌리면 울음이 잡혔을 때 수신이 밀립니다.
+            use_den = bool(web.get("denoise")) and ego is not None
+            rr = None
+            if not use_den:
+                rr, _ = analyze_as_asked(
+                    xs, SAMPLE_RATE, offsets, args, 0.0)
+            sep = None
+            if use_den:
+                # 방위각 화면의 '소음 빼기'. 라이다처럼 계속 도는 소음을 배워 뺀 뒤 방향을 냅니다.
+                try:
+                    sep = ego.locate(xs, offsets, (SIGN_X, SIGN_Y))
+                except Exception as e:
+                    print(f"\n[소음 빼기] 방위각 계산 실패 ({e})")
+                if sep is None:
+                    web["doa"], web["map"] = None, None
+                    web["doa_note"] = ("소음보다 큰 소리가 없습니다" if ego.ready
+                                       else "소음을 배우는 중입니다 (조용한 동안 약 7초)")
+                    return
+                web["doa_note"] = ""
+                tau_d = {k: v - float(offsets.get(f"{k[0]}{k[1]}", 0.0))
+                         for k, v in sep["tau"].items()}
+                t12, t34, t13, t24 = tau_d[(0, 1)], tau_d[(2, 3)], tau_d[(0, 2)], tau_d[(1, 3)]
+                t14, t23 = tau_d[(0, 3)], tau_d[(1, 2)]
+                tx_, ty_ = (t12 + t34) / 2.0, (t13 + t24) / 2.0
+                mism_ = (abs(t12 - t34) + abs(t13 - t24)) / 2.0
+                diag_ = (abs(t14 - (tx_ + ty_)) + abs(t23 - (-tx_ + ty_))) / 2.0
+                rad_ = math.hypot(tx_, ty_) / (D / C_SOUND * SAMPLE_RATE)
+                rr = dict(theta=sep["theta"], conf=sep["quality"], tau=tau_d,
+                          tau_x=tx_, tau_y=ty_, mismatch=mism_, diag=diag_,
+                          radius=rad_, spacing_mm=D * rad_ * 1000.0,
+                          parts=(sep["quality"], math.exp(-mism_ / CALIB_TOL),
+                                 math.exp(-diag_ / CALIB_TOL)),
+                          nwin=0, window="소음 뺌", uncal=not offsets, sharp={},
+                          den=True)
+            elif web.get("denoise") is not True:
+                web["doa_note"] = ""
+            if rr is not None:
+                lim = D / C_SOUND * SAMPLE_RATE
+                tau = {f"{i + 1}{j + 1}": round(float(v), 2)
+                       for (i, j), v in rr["tau"].items()}
+                web["doa"] = {
+                    "theta": round(float(rr["theta"]), 1),
+                    "turn_by": round(TURN_SIGN * float(rr["theta"]), 1),
+                    "conf": round(float(rr["conf"]), 3),
+                    "parts": [round(float(v), 2) for v in rr["parts"]],
+                    "tau_x": round(float(rr["tau_x"]), 2),
+                    "tau_y": round(float(rr["tau_y"]), 2),
+                    "mismatch": round(float(rr["mismatch"]), 2),
+                    "diag": round(float(rr["diag"]), 2),
+                    "tau": tau,
+                    "limit": round(lim, 1),
+                    "over": [k for k, v in tau.items()
+                             if abs(v) > lim * 1.1],
+                    "radius": round(float(rr["radius"]), 3),
+                    "spacing_mm": round(float(rr["spacing_mm"]), 0),
+                    "d_mm": round(D * 1000.0, 0),
+                    "nwin": int(rr.get("nwin", 0)),
+                    "window": rr.get("window", ""),
+                    "uncal": bool(rr.get("uncal", True)),
+                    "peak": round(float(max(rr["sharp"].values())), 2)
+                            if rr.get("sharp") else 0.0,
+                    "t": time.strftime("%H:%M:%S"),
+                    "den": bool(rr.get("den")),
+                }
+                # 각도마다 그럴듯함을 뿌린 지도
+                if sep is not None:
+                    _a = np.radians(sep["ang"])
+                    _o = np.degrees(np.arctan2(SIGN_X * np.sin(_a), SIGN_Y * np.cos(_a)))
+                    _i = np.argsort(_o)
+                    web["map"] = {"ang": [round(float(v), 1) for v in _o[_i]],
+                                  "p": [round(float(v), 4) for v in sep["norm"][_i]],
+                                  "peak": round(float(sep["theta"]), 1),
+                                  "width": round(float(sep["width"]), 1),
+                                  "maxlag": round(float(D * math.sqrt(2.0) / C_SOUND * SAMPLE_RATE + 3), 1)}
+                else:
+                    web["map"] = srp_map(xs, SAMPLE_RATE, offsets)
+                web["doahist"].append(
+                    [round(float(rr["theta"]), 1),
+                     round(float(rr["conf"]), 2)])
+                del web["doahist"][:-150]
+                cal_feed(xs, rr)
+        except Exception:
+            print("\n[라이브 방위각 실패]\n" + traceback.format_exc())
+
     # ── 증폭 자동 조절 ──
     def gain_send(n):
         send_cmd(sock, addrs, f"GAIN {n}")
@@ -1338,8 +2032,20 @@ def run_live(args, offsets):
 
     def web_cmd(c):
         """대시보드에서 온 명령. 증폭 관련은 AutoGain 이 단일 창구입니다."""
+        raw = c
         c = c.upper().strip()
-        if c.startswith("GAIN "):
+        if c.startswith("REC ") or c.startswith("PLAY "):
+            rec_cmd(raw)
+        elif c in ("DENOISE ON", "DENOISE OFF"):
+            web["denoise"] = (c == "DENOISE ON")
+            web["doa_note"] = ""
+            print(f"\n[소음 빼기] 방위각 화면 {'켬' if web['denoise'] else '끔'}")
+        elif c == "NET RESET":
+            net.update(rx=0, lost=0, gaps=0, gaps_lost=0, max_gap_ms=0,
+                       stalls=0, max_proc_ms=0, since=time.time(),
+                       holes=0, hole_ms=0.0, audio_ms=0.0)
+            net_seq.clear()
+        elif c.startswith("GAIN "):
             autogain.enable(False)          # 손으로 만지면 자동은 꺼집니다
             autogain.shift = int(c.split()[1])
             gain_send(autogain.shift)
@@ -1348,6 +2054,8 @@ def run_live(args, offsets):
             autogain.enable(True)
         elif c == "AGC OFF":
             autogain.enable(False)
+        elif c.startswith("CAL "):
+            cal_cmd(c)
         else:
             send_cmd(sock, addrs, c)
         web["ag"] = autogain.state()
@@ -1426,6 +2134,22 @@ def run_live(args, offsets):
             if time.time() - last_ag > 0.25:
                 last_ag = time.time()
                 web["ag"] = autogain.state()
+                if SETTLE_SEC > 0:
+                    ep_tick()
+                if rec is not None:
+                    web["rec"] = dict(rec.status(), log=rec_log)
+                    # 목표는 '받은 소리' 길이 기준입니다. 노드가 소리를 건너뛰면 벽시계보다
+                    # 느리게 차므로, 너무 오래 끌지 않게 벽시계 한도(목표의 3배+30초)를 둡니다.
+                    if rec.armed and rec.target and (
+                            rec.sec() >= rec.target or time.time() - rec.t0 >= 3 * rec.target + 30):
+                        rec_cmd("REC STOP")
+                    if time.time() - web.get("_recs_t", 0.0) > 2.0:
+                        web["_recs_t"] = time.time()
+                        web["recs"] = list_recordings(args.rec)
+                tot_ = net["rx"] + net["lost"]
+                web["net"] = dict(net, hole_ms=round(net["hole_ms"]), audio_ms=round(net["audio_ms"]),
+                                  loss_pct=round(100.0 * net["lost"] / tot_, 3) if tot_ else 0.0,
+                                  secs=int(time.time() - net["since"]))
                 if ego:
                     try:
                         web["noise"] = ego.state()
@@ -1443,6 +2167,7 @@ def run_live(args, offsets):
                           f":{NODE_CMD_PORT} 로 뿌립니다")
                     send_beacon(sock, beacons, args.port)
 
+            t_pre = time.time()
             try:
                 data, addr = sock.recvfrom(4096)
             except socket.timeout:
@@ -1459,11 +2184,61 @@ def run_live(args, offsets):
                 # 마지막 바이트는 옛 펌웨어에서 pad(항상 0) 였고, 지금은 노드의
                 # GAIN_SHIFT 입니다. 0 이면 옛 펌웨어라 그냥 무시합니다.
                 if magic == b"KA":
+                    # 저장한 녹음을 되트는 동안에는 실제 노드를 무시하고, 평소에는
+                    # 재생용 패킷을 무시합니다. 둘이 섞이면 링이 엉킵니다.
+                    is_rp = (nid == REPLAY_NODE)
+                    miss_ = 0              # 이 오디오 블록 바로 앞에서 빠진 프레임 수 (녹음에서 빈칸을 메웁니다)
+                    if is_rp != bool(web.get("replay")):
+                        continue
+                    if is_rp != src_prev[0]:        # 소리 출처가 바뀌면 링과 판별기를 비웁니다
+                        src_prev[0] = is_rp
+                        net_seq.clear()             # 재생 중 건너뛴 구간을 유실로 세지 않게
+                        ring.clear()
+                        ring_n = 0
+                        was_cry = False
+                        if ego:
+                            ego.gap()
+                        if detector is not None:
+                            detector.reset()
+                    if not is_rp:
+                        # 네트워크 계측 — seq 가 건너뛰면 망에서 잃은 것이고, seq 는
+                        # 이어지는데 읽는 간격만 벌어지면 우리가 늦게 읽은 것입니다.
+                        t_now_ = time.time()
+                        net["rx"] += 1
+                        net["max_proc_ms"] = max(net["max_proc_ms"], int(1000 * (t_pre - net_seq.get("t_end", t_pre))))
+                        if t_pre - net_seq.get("t_end", t_pre) > 0.1:
+                            net["stalls"] += 1
+                        st_ = net_seq.get(nid)
+                        if st_:
+                            d_ = (seq - st_[0]) & 0xFFFFFFFF
+                            lost_ = d_ - 1 if 1 < d_ < 100000 else 0
+                            net["lost"] += lost_
+                            if t_now_ - st_[1] > 0.1:
+                                net["gaps"] += 1
+                                net["gaps_lost"] += 1 if lost_ else 0
+                                net["max_gap_ms"] = max(net["max_gap_ms"], int(1000 * (t_now_ - st_[1])))
+                        net_seq[nid] = (seq, t_now_)
+                        if typ == 2 and n > 0:
+                            # 노드가 적어 보낸 '잡힌 시각'(t_us) 이 연속하는데 seq 도 이어지면
+                            # 그 사이 소리는 노드 안에서(I2S 넘침 등) 빠진 것입니다.
+                            exp_us = n * 1e6 / SAMPLE_RATE
+                            net["audio_ms"] += exp_us / 1000.0
+                            tu_ = net_seq.get("tus")
+                            if tu_ is not None:
+                                dt_ = (_t_us - tu_[0]) & 0xFFFFFFFF
+                                if 1.5 * exp_us < dt_ < 1e6:
+                                    # 잡힌 시각이 건너뛴 만큼이 이 앞에서 빠진 소리입니다
+                                    miss_ = int(round((dt_ - exp_us) * SAMPLE_RATE / 1e6))
+                                    if ((seq - tu_[1]) & 0xFFFFFFFF) == 1:
+                                        net["holes"] += 1       # seq 는 이어지니 노드 안에서 빠진 것
+                                        net["hole_ms"] += (dt_ - exp_us) / 1000.0
+                            net_seq["tus"] = (_t_us, seq)
+                        net_seq["t_end"] = time.time()
                     # 포트까지 들고 있어야 NAT 뒤의 노드에도 명령이 갑니다.
                     # 랜에서는 어차피 5006 이라 달라지는 게 없습니다.
                     # 노드 번호로 들고 있습니다. NAT 매핑은 포트가 바뀔 수
                     # 있으니 올 때마다 최신 주소로 갱신합니다.
-                    if addrs.get(nid) != addr:
+                    if addrs.get(nid) != addr and not is_rp:
                         first = nid not in addrs
                         addrs[nid] = addr
                         if first:
@@ -1487,6 +2262,13 @@ def run_live(args, offsets):
                     web["node"], web["ip"], web["pkt"] = nid, addr[0], web["pkt"] + 1
                     web["last_rx"] = time.time()
                     web["quiet"] = bool(flags & 2)
+                    # 노드가 켜질 때 두 I2S 버스(①② / ③④)를 맞춥니다. 실패하면 앞뒤 마이크
+                    # 사이 시간차가 부팅마다 달라져 방향이 통째로 돌아갑니다.
+                    if not is_rp:
+                        al_ = bool(flags & 4)
+                        if web.get("align_ok") is not None and al_ != web["align_ok"]:
+                            print(f"\n[노드] 버스 정렬 {'성공' if al_ else '실패'}로 바뀜 — 노드가 다시 켜졌을 수 있습니다")
+                        web["align_ok"] = al_
                     autogain.observe(node_gain)
                     if ego:
                         ego.set_gain(node_gain)     # 증폭이 바뀌면 다시 배웁니다
@@ -1517,6 +2299,11 @@ def run_live(args, offsets):
                         blk = np.frombuffer(
                             data[HDR_SIZE:HDR_SIZE + n * CHANNELS * 2], dtype="<i2")
                         if blk.size == n * CHANNELS:
+                            if rec is not None:
+                                try:
+                                    rec.write(blk, miss_)
+                                except OSError:
+                                    rec = None      # 디스크 문제로 녹음만 끕니다
                             # 소리가 끊겼다 다시 오면 링을 비웁니다.
                             #
                             # 링은 3초를 들고 있다가 통째로 이어 붙여 분석합니다.
@@ -1580,41 +2367,8 @@ def run_live(args, offsets):
                                 last_doa = time.time()
                                 xs = np.concatenate(ring).astype(np.float64)
                                 xs = xs[-int(LIVE_DOA_WIN * SAMPLE_RATE):]
-                                rr, _ = analyze_as_asked(
-                                    xs, SAMPLE_RATE, offsets, args, 0.0)
-                                if rr is not None:
-                                    lim = D / C_SOUND * SAMPLE_RATE
-                                    tau = {f"{i + 1}{j + 1}": round(float(v), 2)
-                                           for (i, j), v in rr["tau"].items()}
-                                    web["doa"] = {
-                                        "theta": round(float(rr["theta"]), 1),
-                                        "turn_by": round(TURN_SIGN * float(rr["theta"]), 1),
-                                        "conf": round(float(rr["conf"]), 3),
-                                        "parts": [round(float(v), 2) for v in rr["parts"]],
-                                        "tau_x": round(float(rr["tau_x"]), 2),
-                                        "tau_y": round(float(rr["tau_y"]), 2),
-                                        "mismatch": round(float(rr["mismatch"]), 2),
-                                        "diag": round(float(rr["diag"]), 2),
-                                        "tau": tau,
-                                        "limit": round(lim, 1),
-                                        "over": [k for k, v in tau.items()
-                                                 if abs(v) > lim * 1.1],
-                                        "radius": round(float(rr["radius"]), 3),
-                                        "spacing_mm": round(float(rr["spacing_mm"]), 0),
-                                        "d_mm": round(D * 1000.0, 0),
-                                        "nwin": int(rr.get("nwin", 0)),
-                                        "window": rr.get("window", ""),
-                                        "uncal": bool(rr.get("uncal", True)),
-                                        "peak": round(float(max(rr["sharp"].values())), 2)
-                                                if rr.get("sharp") else 0.0,
-                                        "t": time.strftime("%H:%M:%S"),
-                                    }
-                                    # 각도마다 그럴듯함을 뿌린 지도
-                                    web["map"] = srp_map(xs, SAMPLE_RATE, offsets)
-                                    web["doahist"].append(
-                                        [round(float(rr["theta"]), 1),
-                                         round(float(rr["conf"]), 2)])
-                                    del web["doahist"][:-150]
+                                if live_job[0] is None or live_job[0].done():
+                                    live_job[0] = pool.submit(live_doa, xs)
 
                             # 판별에 넣을 소리. 소음 빼기가 켜져 있으면 마이크 4개로
                             # temi 쪽 소리를 누른 것, 아니면 예전처럼 1번 마이크.
@@ -1651,6 +2405,11 @@ def run_live(args, offsets):
                                         if r.get("candidate"):
                                             web["cand_last"] = time.time()
                                             web["cand_why"] = r.get("cand_why", "")
+                                            # YAMNet 이 울음 같다고 본 소리는 확정 전이라도 소음으로
+                                            # 배우지 않습니다. 규칙만으로 된 후보는 라이다에도 자주 켜져서
+                                            # 그것까지 막으면 소음을 아예 못 배웁니다.
+                                            if ego and str(r.get("cand_why", "")).startswith("YAMNet"):
+                                                ego.mark_cry()
                                         # 판정 전용 화면(/cry)이 보는 값
                                         web["live"] = {
                                             "score": round(float(r.get("score", 0)), 3),
@@ -1675,89 +2434,37 @@ def run_live(args, offsets):
                                 except Exception as e:
                                     print(f"\n[흘려듣기] 판별 실패 ({e})")
                                     detector = None
-                            if hit and ring_n >= NFFT:
+                            if SETTLE_SEC > 0:
+                                _now = time.time()
+                                if hit and ep_box[0] is None:
+                                    ep_box[0] = {"t0": _now, "nid": nid, "samples": [],
+                                                 "pub": False, "pub_t": 0.0, "last": 0.0}
+                                    if rec is not None and rec.armed and ring:
+                                        # 첫 울음 표시 — 판정 시각과, 링에서 거슬러 찾은 실제 시작
+                                        xr_ = np.concatenate(ring)
+                                        on_ = find_onset(xr_)
+                                        ring_s_ = len(xr_) / float(SAMPLE_RATE)
+                                        rec.marks.append({
+                                            "kind": "첫 울음",
+                                            "detected_at": round(rec.sec(), 2),
+                                            "onset_at": (round(rec.sec() - (ring_s_ - on_), 2)
+                                                         if on_ is not None else None)})
+                                    print(f"\n▶▶ 울음 감지 — 방향은 {SETTLE_SEC:.0f}초 모아서 확정합니다")
+                                _ep = ep_box[0]
+                                if (_ep is not None and ring_n >= NFFT
+                                        and _now - _ep["last"] >= SETTLE_EVERY
+                                        and _now - (web.get("cry_last") or 0.0) < 1.0):
+                                    _ep["last"] = _now
+                                    pool.submit(cry_job, np.concatenate(ring).astype(np.float64),
+                                                ring_n / SAMPLE_RATE, ego, nid, _ep)
+                            elif hit and ring_n >= NFFT:
                                 x = np.concatenate(ring).astype(np.float64)
                                 t_ms = (time.time() - live_t0) * 1000.0  # 구간 시작 → 판정
                                 print(f"\n▶▶ 울음 감지 — 쌓인 {ring_n / SAMPLE_RATE:.2f}초로 "
                                       f"즉시 계산 (대기 {t_ms:.0f}ms)")
-                                res, extra = analyze_as_asked(
-                                    x, SAMPLE_RATE, offsets, args, 0.0)
-                                sep = None
-                                if ego:
-                                    try:
-                                        sep = ego.locate(x, offsets, (SIGN_X, SIGN_Y))
-                                    except Exception as e:
-                                        print(f"\n[소음 빼기] 방향 계산 실패 ({e})")
-                                if res is not None:
-                                    stamp = time.strftime("%H:%M:%S") + "  흘려듣기"
-                                    if sep:
-                                        # 배선 점검도 소음을 뺀 값으로 합니다. 안 그러면
-                                        # temi 소음 때문에 배선 이상이라고 잘못 알립니다.
-                                        bad_pol = polarity_from(sep["pol"])
-                                        res.update(theta=sep["theta"], conf=sep["conf"])
-                                        res["tau"] = {
-                                            k: v - float(offsets.get(f"{k[0]}{k[1]}", 0.0))
-                                            for k, v in sep["tau"].items()}
-                                        report_ego(sep, stamp)
-                                    else:
-                                        bad_pol = polarity_check(x, SAMPLE_RATE)
-                                        if ego:
-                                            # 소음보다 큰 소리가 없었다는 뜻이라 못 믿습니다
-                                            res["conf"] = min(res["conf"], 0.2)
-                                        report(res, stamp, True, extra)
-                                    warn_polarity(bad_pol)
-                                    web["bad_pol"] = [[i, round(v, 2)] for i, v in bad_pol]
-                                    web["burst"] = {
-                                        "t": time.strftime("%H:%M:%S"),
-                                        "dur": round(ring_n / SAMPLE_RATE, 2),
-                                        "cry": True, "has_angle": True,
-                                        "theta": round(float(res["theta"]), 1),
-                                        "turn_by": round(TURN_SIGN * float(res["theta"]), 1),
-                                        "conf": round(float(res["conf"]), 2),
-                                        "side": side_of(res["theta"]),
-                                        "onsets": int(res.get("nwin", -1)),
-                                        "tau": {f"{i + 1}{j + 1}": round(float(v), 2)
-                                                for (i, j), v in res["tau"].items()},
-                                        "sent": bool(args.post and not bad_pol),
-                                        "why": "배선 이상" if bad_pol else "",
-                                    }
-                                    imp = tau_impossible(res)
-                                    warn_impossible(imp)
-                                    if imp:
-                                        print("   [전송 보류] 불가능한 시간차")
-                                    elif args.post:
-                                        post_async(args.post, res, nid, True)
-
-                                    # ── SoundSense 로 알립니다 ──
-                                    # 막지 않습니다. 배선이 이상하면 각도 대신
-                                    # warn 에 hardware 를 실어 보내고, 쓸지 말지는
-                                    # 받는 쪽이 정합니다. 우리는 판단하지 않습니다.
-                                    t_now = time.time()
-                                    lv = web.get("live") or {}
-                                    mp = web.get("map") or {}
-                                    # 아직 안 끝난 울음이 있으면 **그걸 갱신**합니다.
-                                    # 새로 만들면 한 번 우는 동안 event_id 가 여러
-                                    # 개로 쪼개져서, 받는 쪽이 알림을 여러 번 띄웁니다
-                                    # (맥 세션 실측: 5초 울음이 39.6도와 39.9도
-                                    #  두 건으로 나뉨). 이어지는 동안은 track 입니다.
-                                    prev = web.get("event")
-                                    cont = bool(prev and prev.get("phase") != "end")
-                                    ph = "track" if cont else "final"
-                                    web["event"] = {
-                                        "event_id": (prev["event_id"] if cont
-                                                     else f"cry_{int(t_now)}_{nid}"),
-                                        "phase": ph,
-                                        "started": prev["started"] if cont else t_now,
-                                        "updated": t_now,
-                                        "score": lv.get("score"),
-                                        "yamnet": lv.get("yam"),
-                                        "theta": round(float(res["theta"]), 1),
-                                        "conf": round(float(res["conf"]), 3),
-                                        "width_deg": (sep["width"] if sep
-                                                      else mp.get("width")),
-                                        "impossible": bool(imp),
-                                    }
-                                    publish(soundsense_snapshot(web, phase=ph))
+                                # 방향 계산은 무거워서 수신 루프에서 하면 그동안 오디오 수신과 화면 갱신이
+                                # 멈춥니다. 복사본을 넘기고 바로 돌아옵니다.
+                                pool.submit(cry_job, x, ring_n / SAMPLE_RATE, ego, nid)
                                 ring.clear()
                                 ring_n = 0
                                 if detector is not None:
@@ -1913,6 +2620,9 @@ def main():
                     help="YAMNet 모델 경로 (예: models/yamnet.tflite). "
                          "없으면 규칙 기반만 — 웃음소리를 못 거릅니다")
     ap.add_argument("--save", metavar="DIR", help="버스트를 4채널 WAV 로 저장할 폴더")
+    ap.add_argument("--rec", metavar="DIR", default=os.environ.get("SS_REC") or None,
+                    help="--live 에서 들어오는 4채널 원본을 계속 WAV 로 녹음할 폴더 "
+                         "(환경변수 SS_REC 로도 켭니다). fake_node.py 로 다시 쏠 수 있습니다")
     ap.add_argument("--wav", metavar="FILE", help="저장한 WAV 로 오프라인 재분석")
     ap.add_argument("--orient", action="store_true",
                     help="어레이 방향 부호를 실측해 정합니다 — 정면·오른쪽에서 소리를 냅니다")

@@ -36,6 +36,7 @@ SERVER = "SoundSense"
 # 울음으로 보지 않으려는 것입니다. 대신 **울음이 그친 것을 그만큼 늦게**
 # 압니다 — end 가 마지막 판정에서 10초 뒤에 나갑니다.
 CRY_HOLD_SEC = 10.0
+CLIP_HOLD_SEC = 10.0    # 소리가 깨진 뒤 이만큼만 clipped 로 알립니다
 CAND_HOLD_SEC = 3.0      # 후보 한 번 보이면 이만큼 true 로 둡니다
 DEFAULT_PORT = 8081
 PING_SEC = 15.0
@@ -69,7 +70,9 @@ def _warn(ev, web):
         out.append("wide_peak")
     if not web.get("calib_ok"):
         out.append("no_calib")
-    if (web.get("clip") or 0.0) > 0.0:
+    # 예전에는 한 번이라도 깨진 적이 있으면 영원히 clipped 였습니다. 최근 것만 봅니다.
+    clip_t = web.get("clip") or 0.0
+    if clip_t and time.time() - clip_t < CLIP_HOLD_SEC:
         out.append("clipped")
     pkt = web.get("pkt") or 0
     lost = web.get("lost") or 0
@@ -91,6 +94,10 @@ def snapshot(web, now=None, phase=None):
     # 쪽이 통째로 놓칩니다. 판별 자체는 계속 돕니다 — 내보내는 값만 붙잡습니다.
     cry_last = web.get("cry_last") or 0.0
     crying = bool(cry_last and (now - cry_last) < CRY_HOLD_SEC)
+    # 방향을 모으는 중(울음 시작 ~ SETTLE 초)에는 각도가 없으니 아직 울음 확정으로 내보내지 않습니다.
+    cry_pending = bool(web.get("ep_pending"))
+    if cry_pending:
+        crying = False
     # 울음 후보 — 느슨한 판정이라 오탐이 있습니다. crying 이 놓칠 때를 위한 보조 신호.
     cand_last = web.get("cand_last") or 0.0
     cry_candidate = bool(cand_last and (now - cand_last) < CAND_HOLD_SEC)
@@ -134,6 +141,7 @@ def snapshot(web, now=None, phase=None):
         "server": "SoundSense",
         "now": round(now, 3),
         "crying": crying,
+        "cry_pending": cry_pending,
         "cry_candidate": cry_candidate,
         "cry_candidate_why": web.get("cand_why") if cry_candidate else None,
         "cry": cry,

@@ -65,6 +65,10 @@ YAM_RMS = 0.05                  # YAMNet 에 넣기 전 맞출 RMS (0 이면 정
 # 후보가 CAND_MIN_SEC 이어지면 cand 가 켜집니다. 현장에서 이 숫자만 만지세요.
 CAND_MIN_RMS, CAND_MIN_SEC = 25.0, 0.12
 CAND_RULE, CAND_YAM, CAND_BAND = 0.30, 0.03, 0.45
+# YAMNet 이 이 값 이상으로 '아기 울음'이라 하면 규칙 점수·0.3초 지속 게이트를 기다리지
+# 않고 바로 is_cry 로 봅니다. 값은 YAM_HI 와 같습니다(ESC-50 에서 검출 97.5%,
+# 오경보 2.0%). 0 으로 두면 이 경로를 끕니다.
+YAM_DIRECT = 0.09
 MODEL_HINT = ("[YAMNet 없음] 규칙 기반만 씁니다. 쓰려면 "
               "tfhub.dev/google/yamnet 에서 받아 --model 로 경로를 주세요")
 
@@ -340,8 +344,15 @@ class CryDetector:
         elif score >= TH_OPEN and not impulse:
             self._on, self._run = True, self.hop_sec
         is_cry = self._on and self._run >= MIN_CRY_SEC
+        yam_hit = (YAM_DIRECT > 0 and self.use_yam and self._yam_score is not None
+                   and self._yam_score >= YAM_DIRECT and rms >= MIN_RMS)
+        if yam_hit and not is_cry:
+            is_cry = True
+            score = max(score, _ramp(self._yam_score, YAM_LO, YAM_HI))
 
-        if is_cry:
+        if is_cry and yam_hit and self._run < MIN_CRY_SEC:
+            reason = f"울음 — YAMNet {self._yam_score:.2f} 가 바로 인식"
+        elif is_cry:
             reason = f"울음 — {self._run:.2f}초 이어짐"
         elif not reason:
             reason = (

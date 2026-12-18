@@ -60,7 +60,7 @@ PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .nav a:hover{background:#232834;color:#e6e9ef;border-color:#4c9aff}
  .nav a.cur{background:#4c9aff;border-color:#4c9aff;color:#fff}
 </style></head><body>
-<div class="nav"><a href="/" class="cur">전체</a><a href="/cry">울음 판정</a><a href="/doa">방위각</a><a href="/calib">보정</a></div><h1>소리 방향 모니터 <span class="dim" id="node"></span></h1>
+<div class="nav"><a href="/" class="cur">전체</a><a href="/cry">울음 판정</a><a href="/doa">방위각</a><a href="/calib">보정</a><a href="/rec">녹음</a></div><h1>소리 방향 모니터 <span class="dim" id="node"></span></h1>
 <div class="card" style="margin-bottom:12px;display:flex;align-items:center;gap:16px;flex-wrap:wrap">
  <span id="rx" class="pill bad" style="font-size:15px;padding:7px 16px">확인 중…</span>
  <span><span class="dim">초당 </span><b id="pps">-</b><span class="dim"> 패킷</span></span>
@@ -322,7 +322,7 @@ CRY_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .nav a:hover{background:#232834;color:#e6e9ef;border-color:#4c9aff}
  .nav a.cur{background:#4c9aff;border-color:#4c9aff;color:#fff}
 </style></head><body>
-<div class="nav"><a href="/">전체</a><a href="/cry" class="cur">울음 판정</a><a href="/doa">방위각</a><a href="/calib">보정</a></div><div id="v" class="verdict"><b id="vt">—</b><small id="vs">연결 중…</small></div>
+<div class="nav"><a href="/">전체</a><a href="/cry" class="cur">울음 판정</a><a href="/doa">방위각</a><a href="/calib">보정</a><a href="/rec">녹음</a></div><div id="v" class="verdict"><b id="vt">—</b><small id="vs">연결 중…</small></div>
 <div class="grid">
  <div class="card">
   <div class="row"><span class="dim">최종 점수</span><b id="sc">-</b></div>
@@ -436,7 +436,12 @@ DOA_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .nav a:hover{background:#232834;color:#e6e9ef;border-color:#4c9aff}
  .nav a.cur{background:#4c9aff;border-color:#4c9aff;color:#fff}
 </style></head><body>
-<div class="nav"><a href="/">전체</a><a href="/cry">울음 판정</a><a href="/doa" class="cur">방위각</a><a href="/calib">보정</a></div><h2>방위각 — 각도마다 그럴듯함을 뿌린 지도</h2>
+<div class="nav"><a href="/">전체</a><a href="/cry">울음 판정</a><a href="/doa" class="cur">방위각</a><a href="/calib">보정</a><a href="/rec">녹음</a></div><h2>방위각 — 각도마다 그럴듯함을 뿌린 지도</h2>
+<div class="card" style="margin-bottom:14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+ <button id="dn" onclick="fetch('/cmd?c='+(dnOn?'DENOISE%20OFF':'DENOISE%20ON'))"
+  style="background:#232834;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:8px 16px;font:inherit;cursor:pointer;font-weight:700">라이다 소음 빼기: 꺼짐</button>
+ <span id="dnst" class="dim" style="font-size:13px"></span>
+</div>
 <div class="wrap">
  <div class="card"><h2>방향 지도 (SRP-PHAT)</h2>
   <canvas id="pol" width="520" height="520"></canvas>
@@ -511,9 +516,22 @@ function hist(hs){
   R.beginPath(); R.arc(x,y,2.4,0,7); R.fill();
  });
 }
+let dnOn=false;
+function paintDn(d){
+ dnOn=!!d.denoise;
+ const b=$('dn'); b.textContent='라이다 소음 빼기: '+(dnOn?'켜짐':'꺼짐');
+ b.style.background=dnOn?'rgba(53,196,107,.22)':'#232834';
+ b.style.borderColor=dnOn?'var(--ok)':'var(--line)';
+ const nz=d.noise;
+ let s=nz?('소음 학습 '+(nz.ready?'완료':'중')+' · '+nz.sec+'초분'+(nz.db!=null?' · '+nz.db+' dB':'')):'';
+ if(dnOn&&d.doa_note) s='<b style="color:var(--warn)">'+d.doa_note+'</b> · '+s;
+ if(dnOn&&d.doa&&d.doa.den) s='<span class="pill ok">소음 뺀 값</span> '+s;
+ $('dnst').innerHTML=s;
+}
 async function tick(){
  let d; try{ d=await (await fetch('/data')).json() }catch(e){ return }
  const o=d.doa, m=d.map;
+ paintDn(d);
  polar(m, o?o.conf:0); hist(d.doahist);
  if(m){ $('pk').textContent=(m.peak>=0?'+':'')+m.peak.toFixed(1)+'°';
    $('wd').innerHTML = m.width.toFixed(0)+'° '+
@@ -588,7 +606,7 @@ CALIB_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .nav a:hover{background:#232834;color:#e6e9ef;border-color:#4c9aff}
  .nav a.cur{background:#4c9aff;border-color:#4c9aff;color:#fff}
 </style></head><body>
-<div class="nav"><a href="/">전체</a><a href="/cry">울음 판정</a><a href="/doa">방위각</a><a href="/calib" class="cur">보정</a></div><h1>어레이 보정</h1>
+<div class="nav"><a href="/">전체</a><a href="/cry">울음 판정</a><a href="/doa">방위각</a><a href="/calib" class="cur">보정</a><a href="/rec">녹음</a></div><h1>어레이 보정</h1>
 <div class="sub">위에서부터 차례로. 앞 단계가 초록이 되기 전에는 다음으로 가지 마세요 —
  틀린 값 위에 보정하면 오차가 보정값에 녹아들어 나중에 분리가 안 됩니다.
 </div>
@@ -647,23 +665,62 @@ CALIB_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
 </div>
 
 <div class="step" id="s4"><h2><span class="n">4</span>방향 부호</h2>
- <div class="how">앞뒤·좌우가 뒤집혀 꽂혔는지 실측으로 정합니다. 터미널에서:</div>
- <code>python tools/doa.py --orient --model models/yamnet.tflite</code>
- <div class="how" style="margin-top:8px">정면에서 소리 → 오른쪽에서 소리. 단계마다 안내가 뜹니다.</div>
- <table><tr><td>지금 적용 중</td><td id="v-sign">-</td></tr></table>
+ <div class="how">앞뒤·좌우가 뒤집혀 꽂혔는지 소리로 정합니다. 단추를 누른 뒤
+  <b>박수</b>를 또렷하게 15번쯤 치세요. 소리는 어레이에서 1~2m, 같은 방향에서.</div>
+ <button onclick="cal('START FRONT')">① 정면에서 측정</button>
+ <button onclick="cal('START RIGHT')">② 오른쪽에서 측정</button>
+ <table style="margin-top:8px">
+  <tr><td>정면 결과</td><td id="v-front">-</td></tr>
+  <tr><td>오른쪽 결과</td><td id="v-right">-</td></tr>
+  <tr><td>지금 적용 중</td><td id="v-sign">-</td></tr></table>
 </div>
 
 <div class="step" id="s5"><h2><span class="n">5</span>버스 오프셋</h2>
  <div class="how">①②(I2S0)와 ③④(I2S1)가 몇 샘플 어긋나 시작하는지 뺍니다.
-  <b>4번을 먼저</b> 해야 합니다 — 안 하면 오프셋을 두 배로 잘못 저장합니다.</div>
- <code>python tools/doa.py --calib --model models/yamnet.tflite</code>
- <div class="how" style="margin-top:8px">소리를 <b>정면</b>에 두고 반복해서 내세요.</div>
- <table><tr><td>저장된 보정</td><td id="v-cal">-</td></tr></table>
+  <b>4번을 먼저 적용</b>해야 합니다 — 안 하면 오프셋을 두 배로 잘못 저장합니다.
+  소리를 <b>정면</b>에 두고 박수를 15번쯤 치세요.</div>
+ <button onclick="cal('START OFFSET')">정면에서 오프셋 측정</button>
+ <table style="margin-top:8px">
+  <tr><td>측정 결과</td><td id="v-off">-</td></tr>
+  <tr><td>저장된 보정</td><td id="v-cal">-</td></tr></table>
+</div>
+
+<div class="step" id="s6"><h2><span class="n">6</span>적용</h2>
+ <div class="how">측정 결과를 <code>doa_calib.json</code> 에 저장하고 <b>서버를 끄지 않고 바로</b> 씁니다.
+  적용하기 전에는 아무것도 바뀌지 않습니다.</div>
+ <div id="cal-prog" style="font-size:15px;font-weight:700;color:var(--acc);min-height:22px"></div>
+ <div id="cal-msg" class="how"></div>
+ <button id="cal-apply" onclick="cal('APPLY')">적용하고 저장</button>
+ <button onclick="cal('CANCEL')">측정 취소</button>
+ <button onclick="cal('CLEAR')">결과 버리기</button>
+ <div id="cal-done" class="how"></div>
 </div>
 
 <script>
 const $=i=>document.getElementById(i);
 function g(n){fetch('/cmd?c=GAIN%20'+n)}
+function cal(c){fetch('/cmd?c='+encodeURIComponent('CAL '+c))}
+function paintCal(d){
+ const c=d.cal||{}, r=c.res||{};
+ const dir=(m,sd)=>`${m>=0?'+':''}${m.toFixed(0)}° (흩어짐 ${sd.toFixed(0)}°)`
+   +(sd>35?' <span class="pill warn">흩어짐 큼 — 다시</span>':'');
+ $('v-front').innerHTML = r.y_sign==null ? '-' : dir(r.front_med,r.front_sd)
+   +` → 앞뒤 <b>${r.y_sign>0?'그대로':'뒤집음'}</b>`;
+ $('v-right').innerHTML = r.x_sign==null ? '-' : dir(r.right_med,r.right_sd)
+   +` → 좌우 <b>${r.x_sign>0?'그대로':'뒤집음'}</b>`;
+ $('v-off').innerHTML = r.bus_offset==null ? '-'
+   : `버스 오프셋 ${r.bus_offset>=0?'+':''}${r.bus_offset.toFixed(2)} 샘플`;
+ const sg=d.signs||[1,1];
+ $('v-sign').innerHTML = `x_sign ${sg[0]>0?'+':'-'}1 · y_sign ${sg[1]>0?'+':'-'}1 `
+   +(d.signs_ok?pill('측정값 적용 중','ok'):pill('기본값(측정 안 함)','warn'));
+ $('cal-prog').textContent = c.step ? `측정 중 ${c.n||0}/${c.need||15}` : '';
+ $('cal-msg').textContent = c.msg||'';
+ $('cal-apply').disabled = !((r.x_sign!=null&&r.y_sign!=null)||r.bus_offset!=null);
+ $('cal-done').textContent = c.applied ? ('마지막 적용 '+c.applied) : '';
+ cls($('s4'), d.signs_ok?'good':((c.step==='front'||c.step==='right')?'on':''));
+ cls($('s5'), c.step==='offset'?'on':'');
+ cls($('s6'), (r.x_sign!=null&&r.y_sign!=null)||r.bus_offset!=null?'on':(d.calib_ok?'good':''));
+}
 let agOn=false;
 function agc(){ fetch('/cmd?c=AGC%20'+(agOn?'OFF':'ON')); }
 function paintGain(d){
@@ -709,6 +766,7 @@ async function tick(){
  $('v-pkb').style.background = pct>85?'var(--bad)':(pg?'var(--ok)':'var(--warn)');
  cls($('s1'), pct>85?'bad':(pg?'good':'on'));
  paintGain(d);          // 아래 early return 보다 먼저 — 각도가 없어도 칠해야 합니다
+ paintCal(d);
 
  const o=d.doa;
  if(!o){ $('v-s2').innerHTML=pill('측정 대기','warn'); return; }
@@ -735,12 +793,171 @@ async function tick(){
         :pill(`설정 ${o.d_mm}mm 와 역산 ${o.spacing_mm}mm 가 다릅니다 — --spacing 으로 맞추세요`,'warn'));
  cls($('s3'), !s2ok?'':(rok?'good':'on'));
 
- $('v-sign').innerHTML = o.uncal?pill('보정 안 됨','warn'):pill('보정됨','ok');
- cls($('s4'), o.uncal?'on':'good');
  $('v-cal').innerHTML = o.uncal?pill('없음','warn'):pill('적용 중','ok');
- cls($('s5'), o.uncal?'':'good');
+ if(!(d.cal&&d.cal.step==='offset')) cls($('s5'), o.uncal?'':'good');
 }
 setInterval(tick,400); tick();
+</script></body></html>"""
+
+
+REC_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<title>녹음</title>
+<style>
+ :root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e6e9ef;--dim:#8b93a7;
+       --ok:#35c46b;--warn:#f0a93b;--bad:#ef5350;--acc:#4c9aff}
+ *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);
+   font:14px/1.6 "Malgun Gothic","Apple SD Gothic Neo",sans-serif;padding:18px;max-width:1080px;margin:0 auto}
+ h1{font-size:19px;margin:0 0 4px} .sub{color:var(--dim);font-size:13px;margin-bottom:14px}
+ .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:12px}
+ .card h2{font-size:15px;margin:0 0 8px}
+ .how{color:var(--dim);font-size:13px;margin:4px 0 10px}
+ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}
+ td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left} th{color:var(--dim);font-weight:600}
+ .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700}
+ .ok{background:rgba(53,196,107,.16);color:var(--ok)} .warn{background:rgba(240,169,59,.16);color:var(--warn)}
+ .bad{background:rgba(239,83,80,.16);color:var(--bad)}
+ button{background:#232834;color:var(--fg);border:1px solid var(--line);border-radius:7px;
+   padding:7px 13px;font:inherit;cursor:pointer;margin:2px 4px 2px 0}
+ button:hover:not(:disabled){background:#2b3140} button:disabled{opacity:.4;cursor:default}
+ button.on{background:rgba(76,154,255,.25);border-color:var(--acc);color:#cfe2ff;font-weight:700}
+ button.go{background:var(--ok);border-color:var(--ok);color:#0f1115;font-weight:700}
+ button.stop{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:700}
+ input,select{background:#20242e;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font:inherit}
+ .big{font-size:46px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1}
+ .bar{height:10px;background:#20242e;border-radius:5px;overflow:hidden;margin:8px 0}
+ .bar>i{display:block;height:100%;width:0;background:var(--acc)}
+ .dim{color:var(--dim)}
+ .nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+ .nav a{display:inline-block;padding:8px 16px;border-radius:8px;background:#171a21;border:1px solid #262b36;color:#8b93a7;text-decoration:none;font-size:13.5px;font-weight:600}
+ .nav a:hover{background:#232834;color:#e6e9ef;border-color:#4c9aff}
+ .nav a.cur{background:#4c9aff;border-color:#4c9aff;color:#fff}
+ .row{display:flex;gap:18px;flex-wrap:wrap;align-items:baseline}
+</style></head><body>
+<div class="nav"><a href="/">전체</a><a href="/cry">울음 판정</a><a href="/doa">방위각</a><a href="/calib">보정</a><a href="/rec" class="cur">녹음</a></div>
+<h1>녹음 · 저장 · 재생</h1>
+<div class="sub">노드에서 오는 4채널 원본을 저장하고, 저장한 파일을 서버 안에서 다시 틀어 같은 경로로 분석합니다.</div>
+
+<div class="card" id="cnet"><h2>네트워크 (UDP) 상태</h2>
+ <div id="net-v" style="margin-bottom:6px"></div>
+ <table>
+  <tr><td>받은 패킷</td><td id="n-rx">-</td><td class="dim">초당 375개가 정상</td></tr>
+  <tr><td>유실 (seq 가 건너뜀)</td><td id="n-lost">-</td><td class="dim">망에서 잃은 것</td></tr>
+  <tr><td>읽는 간격이 0.1초 넘게 벌어진 횟수</td><td id="n-gaps">-</td><td class="dim" id="n-gaps2"></td></tr>
+  <tr><td>서버가 0.1초 넘게 바빴던 횟수</td><td id="n-stall">-</td><td class="dim" id="n-stall2"></td></tr>
+  <tr><td>노드 버스 정렬 (①② ↔ ③④)</td><td id="n-al">-</td><td class="dim">실패면 앞뒤·좌우가 통째로 틀어집니다</td></tr>
+  <tr><td>노드 안에서 소리가 빠진 횟수</td><td id="n-hole">-</td><td class="dim" id="n-hole2">노드 시각(t_us)이 건너뜀</td></tr>
+ </table>
+ <button onclick="send('NET RESET')">카운터 초기화</button>
+</div>
+
+<div class="card" id="crec"><h2>녹음</h2>
+ <div id="rec-off" class="how" style="display:none">녹음 폴더가 없습니다. redeploy.ps1 로 올리면 켜집니다.</div>
+ <div id="rec-idle">
+  <div class="how">무엇을 녹음할지 고르세요. 이름이 파일에 붙어 나중에 구분됩니다.</div>
+  <div id="labels"></div>
+  <div style="margin:8px 0">
+   직접 쓰기 <input id="lab" placeholder="예: 정면_울음" style="width:200px">
+   길이 <select id="dur"><option value="30">30초</option><option value="60">1분</option>
+    <option value="120" selected>2분</option><option value="180">3분</option>
+    <option value="300">5분</option><option value="0">직접 멈출 때까지</option></select>
+  </div>
+  <button class="go" id="rec-go" onclick="recStart()">● 녹음 시작</button>
+ </div>
+ <div id="rec-on" style="display:none">
+  <div class="row"><span class="pill bad">● 녹음 중</span><span id="rec-lab" class="dim"></span></div>
+  <div class="big" id="rec-t">00:00</div>
+  <div class="bar"><i id="rec-bar"></i></div>
+  <div class="dim" id="rec-w" style="font-size:13px"></div>
+  <div class="dim" id="rec-f" style="font-size:12.5px"></div>
+  <button class="stop" onclick="send('REC STOP')">■ 중지하고 저장</button>
+ </div>
+ <div id="rec-log" class="how" style="margin-top:8px"></div>
+</div>
+
+<div class="card" id="crp" style="display:none"><h2>재생 중 <span class="pill warn" id="rp-st"></span></h2>
+ <div class="how">재생하는 동안 실제 노드 소리는 무시합니다. 결과는 <a href="/cry" style="color:var(--acc)">울음 판정</a>·<a href="/doa" style="color:var(--acc)">방위각</a> 화면에서 그대로 보입니다.</div>
+ <div class="big" id="rp-t">0:00</div>
+ <div class="bar"><i id="rp-bar"></i></div>
+ <div class="dim" id="rp-f" style="font-size:12.5px"></div>
+ <table style="margin-top:8px"><tr><td>방위각</td><td id="rp-th">-</td><td>신뢰도</td><td id="rp-cf">-</td><td>울음</td><td id="rp-cry">-</td></tr></table>
+ <button class="stop" onclick="send('PLAY STOP')">■ 재생 중지</button>
+</div>
+
+<div class="card"><h2>저장된 녹음</h2>
+ <table id="lib"><tr><th>이름</th><th>메모</th><th>길이</th><th>크기</th><th>시각</th><th></th></tr></table>
+ <div class="how" id="lib-empty">아직 없습니다.</div>
+</div>
+
+<script>
+const $=i=>document.getElementById(i);
+const LABELS=['정면','오른쪽','뒤','왼쪽','라이다만','울음'];
+let picked='';
+function send(c){ return fetch('/cmd?c='+encodeURIComponent(c)); }
+function mmss(s){ s=Math.max(0,Math.floor(s)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
+function pill(t,c){ return `<span class="pill ${c}">${t}</span>`; }
+(function(){ $('labels').innerHTML=LABELS.map(l=>`<button data-l="${l}" onclick="pick('${l}')">${l}</button>`).join(''); })();
+function pick(l){ picked=(picked===l?'':l); document.querySelectorAll('#labels button').forEach(b=>b.className=(b.dataset.l===picked?'on':'')); if(picked) $('lab').value=''; }
+function recStart(){
+ const lab=($('lab').value.trim()||picked||'').replace(/\\s+/g,'_');
+ send('REC START '+$('dur').value+' '+lab);
+}
+function play(f){ send('PLAY '+f); }
+async function tick(){
+ let d; try{ d=await (await fetch('/data')).json() }catch(e){ return }
+ const n=d.net;
+ if(n){
+  $('n-rx').textContent=n.rx.toLocaleString()+'  ('+n.secs+'초 동안)';
+  $('n-lost').innerHTML=n.lost.toLocaleString()+'  ('+n.loss_pct+'%) '+(n.lost===0?pill('없음','ok'):(n.loss_pct>0.5?pill('많음','bad'):pill('조금','warn')));
+  $('n-gaps').textContent=n.gaps+'번';
+  $('n-gaps2').textContent='가장 긴 간격 '+n.max_gap_ms+'ms, 그중 유실이 있던 것 '+n.gaps_lost+'번';
+  $('n-stall').textContent=n.stalls+'번';
+  $('n-stall2').textContent='가장 오래 바빴던 시간 '+n.max_proc_ms+'ms';
+  $('n-al').innerHTML = d.align_ok==null?'-':(d.align_ok?pill('성공','ok'):pill('실패','bad'));
+  $('n-hole').innerHTML=n.holes+'번 '+(n.holes===0?pill('없음','ok'):pill(n.hole_ms+'ms 빠짐','bad'));
+  $('n-hole2').textContent='받은 소리 '+(n.audio_ms/1000).toFixed(0)+'초 중 노드가 건너뛴 비율 '+(n.audio_ms?(100*n.hole_ms/(n.audio_ms+n.hole_ms)).toFixed(1):0)+'%';
+  let v;
+  if(n.rx<500) v=pill('모으는 중','warn');
+  else if(n.hole_ms>0.02*(n.audio_ms+n.hole_ms)) v=pill('노드가 소리를 건너뛰고 있습니다 (노드 쪽 문제)','bad');
+  else if(n.loss_pct>0.5) v=pill('망에서 패킷을 잃고 있습니다','bad');
+  else if(n.stalls>0||n.gaps>0) v=pill('유실은 없는데 읽는 쪽이 늦었습니다 (서버 처리 지연)','warn');
+  else v=pill('망·서버 모두 정상','ok');
+  $('net-v').innerHTML=v;
+ }
+ const r=d.rec, rp=d.replay;
+ $('rec-off').style.display = r===null||r===undefined ? '' : 'none';
+ $('crec').querySelectorAll('#rec-idle,#rec-on').forEach(e=>e.style.display='none');
+ if(r){
+  if(r.on){
+   $('rec-on').style.display='';
+   const tg=r.target||0;
+   $('rec-t').textContent=mmss(r.sec)+(tg?' / '+mmss(tg):'');
+   $('rec-w').textContent='받은 소리 '+mmss(r.sec)+' · 시계로 흐른 시간 '+mmss(r.wall||0)
+     +(r.wall-r.sec>3?' · 노드가 소리를 건너뛴 만큼 소리 시간이 느리게 갑니다':'');
+   $('rec-bar').style.width=(tg?Math.min(100,100*r.sec/tg):0)+'%';
+   $('rec-lab').textContent=(r.label||'(이름 없음)')+(r.marks?'  · 울음 표시 '+r.marks+'개':'');
+   $('rec-f').textContent=r.file;
+  } else { $('rec-idle').style.display=''; $('rec-go').disabled=!!rp; }
+  $('rec-log').innerHTML=(r.log&&r.log.length)?('방금 저장: '+r.log.map(x=>`${x.t} ${x.file} (${x.sec}초)`).join(' · ')):'';
+ }
+ $('crp').style.display=rp?'':'none';
+ if(rp){
+  $('rp-st').textContent=rp.state;
+  $('rp-t').textContent=mmss(rp.sec)+' / '+mmss(rp.total);
+  $('rp-bar').style.width=(rp.total?Math.min(100,100*rp.sec/rp.total):0)+'%';
+  $('rp-f').textContent=rp.file;
+  const o=d.doa, L=d.live;
+  $('rp-th').textContent=o?((o.theta>=0?'+':'')+o.theta+'°'):'-';
+  $('rp-cf').textContent=o?o.conf.toFixed(2):'-';
+  $('rp-cry').innerHTML=L?(L.is_cry?pill('울음','ok'):(d.cand_last&&d.now-d.cand_last<3?pill('후보','warn'):'<span class="dim">조용</span>')):'-';
+ }
+ const lib=d.recs||[];
+ $('lib-empty').style.display=lib.length?'none':'';
+ const busy=!!(r&&r.on)||!!rp;
+ $('lib').innerHTML='<tr><th>이름</th><th>메모</th><th>길이</th><th>크기</th><th>시각</th><th></th></tr>'+lib.map(x=>
+  `<tr><td>${x.file}</td><td>${x.label||''}${x.marks?' <span class="pill warn">울음 '+x.marks+'</span>':''}</td><td>${mmss(x.sec)}</td><td>${x.mb}MB</td><td>${x.started}</td>`
+  +`<td><button ${busy?'disabled':''} onclick="play('${x.file}')">▶ 재생</button></td></tr>`).join('');
+}
+setInterval(tick,500); tick();
 </script></body></html>"""
 
 
@@ -780,10 +997,16 @@ def start(port, state, cmd_fn):
                     body = json.dumps({"error": str(e)}).encode()
                 self._send(body, "application/json; charset=utf-8")
             elif u.path == "/cmd":
-                c = (parse_qs(u.query).get("c") or ["AUTO"])[0].upper().strip()
-                if c in ("STREAM", "AUTO", "OFF", "QUIET", "GO"):
+                raw = (parse_qs(u.query).get("c") or ["AUTO"])[0].strip()
+                c = raw.upper()
+                if c.startswith("REC ") or c.startswith("PLAY ") or c in ("NET RESET", "DENOISE ON", "DENOISE OFF"):
+                    cmd_fn(raw)
+                elif c in ("STREAM", "AUTO", "OFF", "QUIET", "GO"):
                     cmd_fn(c)
                     state["mode"] = c
+                elif c.startswith("CAL "):
+                    # 웹 보정 — 측정 시작/취소/적용. 실제 처리는 doa.py 가 합니다.
+                    cmd_fn(c)
                 elif c in ("AGC ON", "AGC OFF"):
                     # 증폭 자동 조절 — 실제 상태는 doa.py 의 AutoGain 이 들고
                     # 있습니다. 여기서 state 를 건드리면 둘이 어긋납니다.
@@ -796,6 +1019,8 @@ def start(port, state, cmd_fn):
                         if 10 <= n <= 16:
                             cmd_fn(f"GAIN {n}")
                 self._send(b"ok", "text/plain")
+            elif u.path.rstrip("/") == "/rec":
+                self._send(REC_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             elif u.path.rstrip("/") == "/calib":
                 self._send(CALIB_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             elif u.path.rstrip("/") == "/doa":

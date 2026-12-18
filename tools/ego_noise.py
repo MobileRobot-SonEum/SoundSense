@@ -18,6 +18,7 @@ ego_noise.py — temi 가 스스로 내는 소리(팬, 라이다, 바퀴)를 서
 """
 
 import math
+import threading
 from collections import deque
 
 import numpy as np
@@ -41,6 +42,12 @@ FAST_SEC = 0.35                 # 지금 들리는 소리의 상관행렬을 재
 WEIGHT_EVERY = 4                # 필터는 몇 칸마다(약 43ms) 다시 계산합니다
 # 모의실험 800번에서 이 값 이상이면 오차 20도 안에 100% 들었습니다(합성 소리).
 CONF_OK = 0.40
+# 방향 품질(quality, 0~1). 봉우리 높이(conf)는 소음을 빼면 늘 0.3 안팎이라 맞는 방향과
+# 라이다 잔여물을 못 가릅니다. 실측(12/18 녹음 5개)에서 가른 것은 이 둘이었습니다.
+#   봉우리 폭       맞음 16~22°  / 라이다·흐린 소리 54~88°
+#   두 번째와의 차  맞음 0.24~0.32 / 라이다·흐린 소리 0.10~0.13
+Q_GAP_LO, Q_GAP_HI = 0.10, 0.30       # 차가 이 사이에서 0 → 1
+Q_W_GOOD, Q_W_BAD = 20.0, 70.0        # 폭이 이 사이에서 1 → 0
 
 PI, PJ = np.triu_indices(4, 1)
 
@@ -67,6 +74,9 @@ class EgoNoise:
 
     def clear(self):
         """배운 소음을 모두 버립니다. 마이크 증폭이 바뀌면 크기가 안 맞습니다."""
+        # locate() 는 별도 스레드에서 돕니다. 그동안 feed() 가 blocks 를 바꾸므로
+        # 담는 곳과 읽는 곳을 이 자물쇠로 묶습니다 (짧게만 잡습니다).
+        self._lock = getattr(self, "_lock", None) or threading.Lock()
         self.blocks = deque(maxlen=KEEP_BLOCKS)
         self.wait = deque()
         self.guard, self.tick = 0.0, 0
@@ -138,8 +148,9 @@ class EgoNoise:
                             ).astype(np.complex64),
                     "floor": np.log(np.percentile(p, FLOOR_PCT, axis=0) + 1.0
                                     ).astype(np.float32)})
-                while len(self.wait) > HOLD_BLOCKS:
-                    self.blocks.append(self.wait.popleft())
+                with self._lock:
+                    while len(self.wait) > HOLD_BLOCKS:
+                        self.blocks.append(self.wait.popleft())
         self.tick += 1
         if self.ready and self.tick >= self.per_block // 2 \
                 and len(self.recent) >= self.per_block:        # 0.5초마다 다시 고릅니다
@@ -160,9 +171,11 @@ class EgoNoise:
         봅니다. 울음은 배음 자리 몇 칸만 올리고 사이사이 쉬기 때문입니다.
         """
         now = np.log(np.percentile(power, FLOOR_PCT, axis=0) + 1.0)[self.band]
-        F = np.stack([b["floor"] for b in self.blocks])[:, self.band]
+        with self._lock:
+            blocks = list(self.blocks)
+        F = np.stack([b["floor"] for b in blocks])[:, self.band]
         dist = np.median(np.abs(F - now), axis=1)
-        return [self.blocks[i] for i in np.argsort(dist, kind="stable")[:PICK_BLOCKS]]
+        return [blocks[i] for i in np.argsort(dist, kind="stable")[:PICK_BLOCKS]]
 
     # ── 판별용 소리에서 소음 줄이기 ──
 
@@ -236,8 +249,14 @@ class EgoNoise:
         theta = math.degrees(math.atan2(signs[0] * math.sin(th), signs[1] * math.cos(th)))
         lo, hi = float(v.min()), float(v.max())
         norm = (v - lo) / (hi - lo + 1e-12)
+        far = np.abs((self.ang - self.ang[k] + 180.0) % 360.0 - 180.0) > 30.0
+        gap = float(1.0 - norm[far].max()) if far.any() else 0.0     # 두 번째 봉우리와의 차
+        width = float((norm > 0.7).sum() * 2.0)
+        quality = 0.5 * float(np.clip((gap - Q_GAP_LO) / (Q_GAP_HI - Q_GAP_LO), 0, 1)) \
+            + 0.5 * float(np.clip((Q_W_BAD - width) / (Q_W_BAD - Q_W_GOOD), 0, 1))
         return {"theta": theta, "conf": float(np.clip(b, 0.0, 1.0)),
-                "width": float((norm > 0.7).sum() * 2.0), "learned": self.ready,
+                "ang": self.ang.copy(), "norm": norm,       # 방향 지도(부호 적용 전)
+                "width": width, "gap": gap, "quality": quality, "learned": self.ready,
                 "tau": tau, "pol": pol,
                 "snr_db": float(10 * np.log10(max(1e-3, ((p.mean(0) - pn).clip(0).sum())
                                                   / (pn.sum() + 1e-9))))}
