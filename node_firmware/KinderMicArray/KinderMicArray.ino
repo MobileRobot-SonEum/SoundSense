@@ -14,12 +14,16 @@
  *     OFF     음량만
  *     QUIET   측정 중단  ← 로봇이 말하거나 움직이는 동안
  *     GO      측정 재개
+ *     LOG <n> n번째 바이트부터의 로그를 물어본 쪽으로 돌려줌 (아래 '무선 로그')
+ *     VIA WS  WebSocket 으로 집 밖의 서버에 보내기 (아래 'WebSocket 으로 보내기')
  *
  *   ⚠️ 보드 패키지는 esp32 by Espressif **2.0.17**.  3.x 는 I2S 드라이버가 달라 컴파일 안 됩니다.
  */
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <WiFiClientSecure.h>   // VIA WS
+#include <mbedtls/base64.h>
 #include <driver/i2s.h>
 #include <driver/gpio.h>
 #include <rom/gpio.h>
@@ -29,6 +33,68 @@
 #include <esp_heap_caps.h>
 #include <Preferences.h>
 #include <esp_wpa2.h>          // 학교망(WPA2-Enterprise). 코어 2.x 의 레거시 EAP API
+#include <ArduinoOTA.h>        // 무선으로 펌웨어 올리기 — USB 를 안 꽂아도 됩니다
+
+/* ── 무선 로그 ───────────────────────────────────────────────────────
+ * USB 로 찍는 것을 그대로 찍으면서 메모리에도 남깁니다. USB 를 빼 두고도
+ * 같은 망에서 로그를 보려고 넣었습니다.
+ *
+ * 노드가 먼저 뿌리지 않습니다. LOCAL_PORT 로 "LOG <n>" 이 올 때만, 로그의
+ * n번째 바이트(부팅부터 센 것)부터 한 패킷을 물어본 쪽에 돌려줍니다:
+ *     KALOG <부팅번호> <시작위치> <지금까지 총량> <켜진 지 ms>\n + 내용(최대 1024B)
+ * 패킷이 사라지면 받는 쪽이 같은 n 으로 다시 물으면 됩니다. 노드는 누가 보는지
+ * 기억하지 않아도 되고, 아무도 안 보면 전송량이 0 입니다.
+ *
+ * 버퍼를 둘로 나눈 이유: 보낼 곳이 꺼져 있으면 [전송] 실패 줄이 2초마다 찍혀서
+ * 링 하나로는 1분쯤이면 부팅 로그(I2S 자기점검 등, 실측 약 2.4KB)가 밀려납니다.
+ * 그래서 처음 4KB 는 재부팅할 때까지 지우지 않습니다.
+ *
+ * ⚠️ 암호화도 인증도 없습니다. 같은 망이면 누구나 볼 수 있으니
+ *    **비밀번호를 Serial 로 찍지 마세요** (지금은 글자 수만 찍습니다).
+ *
+ * loop() 와 같은 태스크에서만 씁니다(OTA 콜백 포함). ISR 이나 다른 태스크에서
+ * 찍게 되면 잠금이 필요합니다.
+ */
+#define LOG_BOOT  4096            // 부팅 직후 — 계속 보관
+#define LOG_RING  4096            // 최근 — 오래된 것부터 덮어씀
+#define LOG_CHUNK 1024            // 한 패킷에 싣는 양
+
+class LogTee : public Print {
+ public:
+  void begin(unsigned long baud) { Serial.begin(baud); bootId = esp_random(); }
+  int  available()               { return Serial.available(); }
+  int  read()                    { return Serial.read(); }
+  using Print::write;
+  size_t write(uint8_t ch) override { keep(ch); return Serial.write(ch); }
+  size_t write(const uint8_t *p, size_t len) override {
+    for (size_t i = 0; i < len; i++) keep(p[i]);
+    return Serial.write(p, len);
+  }
+  // from 부터 꺼냅니다. 이미 덮어쓴 자리면 from 을 남아 있는 곳으로 당깁니다.
+  size_t copy(uint32_t &from, uint8_t *out, size_t cap) const {
+    if (from > total) from = total;
+    uint32_t oldest = total > LOG_RING ? total - LOG_RING : 0;
+    uint32_t end = total;
+    bool inBoot = from < LOG_BOOT;
+    if (inBoot) { if (end > LOG_BOOT) end = LOG_BOOT; }
+    else if (from < oldest) from = oldest;
+    size_t n = end - from;
+    if (n > cap) n = cap;
+    for (size_t i = 0; i < n; i++)
+      out[i] = inBoot ? boot[from + i] : ring[(from + i) % LOG_RING];
+    return n;
+  }
+  uint32_t total = 0, bootId = 0;
+ private:
+  void keep(uint8_t ch) {
+    if (total < LOG_BOOT) boot[total] = ch;
+    ring[total % LOG_RING] = ch;
+    total++;
+  }
+  uint8_t boot[LOG_BOOT], ring[LOG_RING];
+};
+LogTee logTee;
+#define Serial logTee             // 이 아래의 Serial.print 는 모두 USB + 메모리로 갑니다
 
 // ───────── 설정 ─────────
 
@@ -48,7 +114,7 @@
 // 그래서 **비밀번호를 소스에 적지 않아도 됩니다.** 여기 적힌 건 NVS 가 비었을 때의 예비값입니다.
 // 네트워크가 바뀔 때마다 다시 빌드·플래시하지 않으려고 이렇게 했습니다
 // (핫스팟 -> 공유기로 한 번 겪었고, 시연장에서 또 바뀔 수 있습니다).
-#define WIFI_SSID    "iPhone (3)"
+#define WIFI_SSID    ""                      // 공개 저장소라 비워 둡니다 — 시리얼 "WIFI" 명령으로 넣으세요
 #define WIFI_PASS    ""                      // 비워 둡니다 — 시리얼 "WIFI" 명령으로 넣으세요
 // ⚠️ 아이폰 핫스팟을 쓸 때는 아이폰에서
 //    설정 → 개인용 핫스팟 → "최대 호환성" 을 **켜야** 합니다.
@@ -214,9 +280,10 @@ bool quiet = false;               // 로봇이 말하거나 주행 중
  *
  * 시리얼로 넣습니다 (UDP 가 아니라 **시리얼**인 이유: Wi-Fi 가 안 붙은 상태에서
  * 고쳐야 하는데 UDP 로는 못 보냅니다. 그리고 비번이 망에 떠다니지 않습니다):
- *     WIFI <ssid> <pass>      예) WIFI U+Net9203 mypassword
- *     SERVER <ip>             예) SERVER 192.168.219.102
+ *     WIFI <ssid> <pass>      예) WIFI MyRouter mypassword
+ *     SERVER <ip>             예) SERVER 192.168.0.10
  *     NETCFG                  지금 값 보기 (비번은 길이만)
+ *     TCPTEST <ip> <port>     노드에서 그 주소로 TCP 가 열리는지 시험 (OTA 진단용)
  *     WIFICLR                 저장된 망을 전부 지웁니다
  *     EAP <ssid> <id> <user> <pw>   학교망(HY-WiFi·eduroam). 비번은 마지막에 통째로
  *     EAPM PEAP | TTLS        학교망 방식 (기본 PEAP/MSCHAPv2)
@@ -255,9 +322,18 @@ static void cfgSaveWifiAll() {
   prefs.end();
 }
 
+String cfgWsUrl, cfgWsKey;        // 'WebSocket 으로 보내기' 참고
+bool   cfgViaWs = false;          // 저장된 선택
+bool   wsOn     = false;          // 이번 부팅에서 실제로 쓰는가
+static void cfgSaveStr(const char *k, const String &v) {
+  prefs.begin("kinder", false); prefs.putString(k, v); prefs.end();
+}
 static void cfgLoad() {
   prefs.begin("kinder", true);
   cfgServer = prefs.getString("srv", SERVER_IP);
+  cfgWsUrl  = prefs.getString("wsurl", "");
+  cfgWsKey  = prefs.getString("wskey", "");
+  cfgViaWs  = prefs.getString("via", "UDP") == "WS";
   eapSsid   = prefs.getString("eap_ssid", "");
   eapId     = prefs.getString("eap_id",   "");
   eapUser   = prefs.getString("eap_user", "");
@@ -348,6 +424,8 @@ static void cfgPrint() {
                   eapMethod == EAP_TTLS ? "TTLS/MSCHAPv2" : "PEAP/MSCHAPv2");
   Serial.print("[설정] 보낼곳 "); Serial.print(cfgServer);
   Serial.print(":"); Serial.println(SERVER_PORT);
+  Serial.printf("[설정] 보내는 길 %s · WSURL %s · WSKEY %d자\r\n", cfgViaWs ? "WS" : "UDP",
+                cfgWsUrl.length() ? cfgWsUrl.c_str() : "(없음)", cfgWsKey.length());
 }
 
 // 저장된 망 중 지금 전파가 잡히는 것을 고릅니다. 없는 망에 WiFi.begin 을
@@ -482,7 +560,8 @@ static_assert(sizeof(Header) + BLOCK_BYTES <= sizeof(packet), "packet[] 이 작�
 // 2 이상이면 버스트 도중에 따라잡고 여유 슬롯도 계속 늘어납니다.
 static_assert(PREROLL_DRAIN >= 2, "PREROLL_DRAIN 은 2 이상이어야 버스트 도중에 따라잡습니다");
 
-struct PreMeta { uint32_t t_us; uint16_t rmsBand; uint16_t rmsFull; };   // 슬롯당 8바이트
+struct PreMeta { uint32_t t_us; uint16_t rmsBand; uint16_t rmsFull;
+                 volatile uint32_t gen; };      // 슬롯당 12바이트. gen 은 쓸 때마다 바뀝니다
 
 int16_t  *preBuf   = NULL;      // 링버퍼 PCM (preSlots × 1024바이트)
 PreMeta  *preMeta  = NULL;      // 슬롯별 '잡힌 시각'과 음량
@@ -798,9 +877,9 @@ bool setupPreroll() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
 
-  for (int ms = PREROLL_MS; ms >= PREROLL_MIN_MS; ms -= 40) {
+  for (int ms = wsOn ? PREROLL_MIN_MS : PREROLL_MS; ms >= PREROLL_MIN_MS; ms -= 40) {
     int depth = (ms * SR / 1000) / FRAME;     // 보낼 블록 수
-    int slots = depth + 2;                    // 링 크기 (위 주석 참고)
+    int slots = depth + (wsOn ? 10 : 2);      // 링 크기 (위 주석, 'WebSocket 으로 보내기' 참고)
     size_t pcmBytes = (size_t)slots * BLOCK_BYTES;
 
     int16_t *b = (int16_t *)heap_caps_malloc(pcmBytes,
@@ -814,6 +893,7 @@ bool setupPreroll() {
                                              MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
     if (!m) { heap_caps_free(b); continue; }
 
+    memset(m, 0, sizeof(PreMeta) * slots);
     preBuf = b; preMeta = m; preSlots = slots; preDepth = depth; prerollMs = ms;
     Serial.printf("[프리롤] ✅ %dms 확보 — %d블록 / 링 %d슬롯 / %u B\r\n",
                   ms, depth, slots, (unsigned)pcmBytes);
@@ -833,6 +913,298 @@ bool setupPreroll() {
   return false;
 }
 
+/* ── WebSocket 으로 보내기 ("VIA WS") ───────────────────────────────
+ * 공유기에 포트를 열지 않고 집 밖의 서버로 소리를 보내는 길입니다. 노드가 먼저
+ * wss 로 연결을 걸고, UDP 로 보내던 패킷을 **그대로** 이어 붙여 보냅니다. 서버의
+ * tools/node_ws.py 가 풀어서 doa.py 에 넘기고, doa.py 의 명령은 같은 연결로 옵니다.
+ *
+ *   WSURL wss://주소[:포트]/경로     보낼 곳 (저장됨)
+ *   WSKEY <키>                       서버의 NODE_KEY 와 같은 값 (저장됨, 화면에 안 찍음)
+ *   VIA WS | VIA UDP                 길 바꾸기 (저장하고 재부팅). 기본은 UDP
+ *
+ * ■ 연결이 없는 동안은 저절로 UDP 로 보냅니다. 그래서 같은 망이면 소리가 안 끊깁니다.
+ *
+ * ■ 복사본을 쌓지 않습니다. TCP 는 100ms 씩 막힐 수 있는데 그만큼을 따로 담을
+ *   메모리가 없습니다. 그래서 큐에는 머리와 '링의 몇 번 칸' 만 넣고, 소리는 보내기
+ *   직전에 링에서 꺼냅니다. 그사이 덮어써진 칸은 gen 이 달라져서 알아채고 버립니다.
+ *
+ * ■ 메모리: TLS 가 16KB 짜리 연속 버퍼를 두 개 씁니다. 프리롤 200ms(78KB)와 같이는
+ *   못 잡아서(실측: 남은 연속 블록 32756B), 이 모드에서는 프리롤 120ms + 여유 10칸 =
+ *   링 55칸(56KB)으로 줄입니다. 게이트 지연 106ms 는 여전히 덮습니다.
+ *
+ * ■ 네트워크 일은 코어 0 의 태스크가 합니다. loop() 에서 하면 I2S 가 넘칩니다.
+ *   태스크는 Serial 을 쓰지 않고 wsNoteQ 로 넘겨 loop() 가 찍습니다(LogTee 참고).
+ */
+#define WS_BLOCK   (sizeof(Header) + BLOCK_BYTES)
+#define WS_BATCH   3              // 한 프레임에 담을 블록 (8ms)
+#define WS_WAIT_MS 10             // 덜 찼어도 이만큼 지나면 보냄
+#define WS_PING_MS 10000
+#define WS_DEAD_MS 30000          // 아무것도 안 오면 끊고 다시 붙음
+
+// pages.dev, workers.dev, trycloudflare.com 이 쓰는 발급처(Google, Let's Encrypt)의 루트.
+// macOS 의 시스템 루트에서 꺼냈습니다. 가장 이른 것이 2036년에 끝납니다. 같은 발급처의 RSA 루트는
+// 뺐습니다. 이 노드는 ECDSA 인증서를 받고, 둘을 더 넣으면 힙을 그만큼 더 씁니다.
+static const char WS_ROOTS[] =
+  // GTS Root R4
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
+  "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
+  "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
+  "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
+  "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
+  "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
+  "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
+  "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
+  "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
+  "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
+  "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
+  "-----END CERTIFICATE-----\n"
+  // ISRG Root X2
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw\n"
+  "CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg\n"
+  "R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00\n"
+  "MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT\n"
+  "ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw\n"
+  "EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW\n"
+  "+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9\n"
+  "ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T\n"
+  "AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI\n"
+  "zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW\n"
+  "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n"
+  "/q4AaOeMSQ+2b1tbFfLn\n"
+  "-----END CERTIFICATE-----\n"
+;
+
+struct WsItem { Header h; int16_t slot; uint32_t gen; };
+static QueueHandle_t wsQ = NULL, wsCmdQ = NULL, wsNoteQ = NULL;
+static String   wsHost, wsPath;
+static uint16_t wsPort = 443;
+static uint8_t *wsBuf = NULL;
+static volatile bool     wsUp = false;
+static TaskHandle_t wsHandle = NULL;
+static volatile uint32_t wsSent = 0, wsLost = 0, wsMaxMs = 0;
+RTC_NOINIT_ATTR static uint32_t wsCrash, wsCrashMark;   // 재부팅해도 남고, 전원을 빼면 사라집니다
+
+static void wsNote(const char *fmt, ...) {
+  char m[112];
+  va_list a; va_start(a, fmt); vsnprintf(m, sizeof(m), fmt, a); va_end(a);
+  xQueueSend(wsNoteQ, m, 0);
+}
+
+static bool wsParse(const String &url) {
+  if (!url.startsWith("wss://")) return false;
+  String rest = url.substring(6);
+  int sl = rest.indexOf('/');
+  String host = sl < 0 ? rest : rest.substring(0, sl);
+  wsPath = sl < 0 ? String("/") : rest.substring(sl);
+  int co = host.indexOf(':');
+  wsPort = co < 0 ? 443 : host.substring(co + 1).toInt();
+  wsHost = co < 0 ? host : host.substring(0, co);
+  return wsHost.length() > 3 && wsPort > 0;
+}
+
+// loop() 에서: 보낼 패킷을 큐에 넣습니다. slot 이 -1 이면 머리만(음량) 보냅니다.
+// (인자가 Header 가 아닌 이유: 아두이노가 함수 선언을 Header 정의보다 앞에 만들어 넣습니다)
+static void wsPut(const void *head, int slot) {
+  WsItem it;
+  memcpy(&it.h, head, sizeof(Header));
+  it.slot = slot;
+  it.gen  = slot < 0 ? 0 : preMeta[slot].gen;
+  if (xQueueSend(wsQ, &it, 0) != pdTRUE) wsLost++;
+}
+
+static bool wsWrite(WiFiClientSecure &c, const uint8_t *p, size_t len) {
+  uint32_t t0 = millis();
+  while (len) {
+    size_t n = c.write(p, len);      // 일부만 쓰고 돌아올 수 있습니다
+    if (n == 0 || n > len) return false;
+    p += n; len -= n;
+  }
+  uint32_t dt = millis() - t0;
+  if (dt > wsMaxMs) wsMaxMs = dt;
+  return true;
+}
+
+// buf 앞 8바이트를 비워 두고 부릅니다. 클라이언트는 반드시 가려서(mask) 보내야 합니다.
+static bool wsFrame(WiFiClientSecure &c, uint8_t op, uint8_t *buf, size_t len) {
+  uint32_t mask = esp_random();
+  uint8_t *body = buf + 8, *at = body;
+  for (size_t i = 0; i < len; i++) body[i] ^= ((uint8_t *)&mask)[i & 3];
+  memcpy(at -= 4, &mask, 4);
+  if (len > 125) { *--at = len & 0xff; *--at = len >> 8; *--at = 0x80 | 126; }
+  else           { *--at = 0x80 | len; }
+  *--at = 0x80 | op;
+  return wsWrite(c, at, body + len - at);
+}
+
+// 서버가 보낸 것: 명령(글자), ping, 닫기. 우리 서버는 짧은 것만 보냅니다.
+static const char *wsPoll(WiFiClientSecure &c, uint8_t *rx, size_t &have, uint32_t &heard) {
+  int av;
+  while ((av = c.available()) > 0) {
+    int r = c.read(rx + have, min((size_t)av, (size_t)136 - have));
+    if (r <= 0) break;
+    have += r; heard = millis();
+    while (have >= 2) {
+      size_t len = rx[1] & 0x7f;
+      if ((rx[1] & 0x80) || len > 125) return "모르는 프레임";
+      if (have < 2 + len) break;
+      uint8_t op = rx[0] & 0x0f;
+      if (op == 8) return "서버가 닫음";
+      if (op == 9) {
+        uint8_t pong[8 + 125];
+        memcpy(pong + 8, rx + 2, len);
+        if (!wsFrame(c, 10, pong, len)) return "보내다 끊김";
+      }
+      if (op == 1 && len < 64) {
+        char cmd[64] = {0};
+        memcpy(cmd, rx + 2, len);
+        // 밖에서 오는 명령은 이것만 받습니다. Wi-Fi 나 보낼 곳은 같은 망에서만 바꿉니다.
+        static const char *ok[] = {"STREAM", "AUTO", "OFF", "QUIET", "GO", "GAIN "};
+        for (const char *k : ok)
+          if (!strncmp(cmd, k, strlen(k))) { xQueueSend(wsCmdQ, cmd, 0); break; }
+      }
+      have -= 2 + len;
+      memmove(rx, rx + 2 + len, have);
+    }
+  }
+  return c.connected() ? NULL : "끊김";
+}
+
+static const char *wsSession(WiFiClientSecure &c) {
+  uint32_t t0 = millis();
+  c.setCACert(WS_ROOTS);
+  c.setHandshakeTimeout(20);
+  disableCore0WDT();                 // 인증서 확인은 코어 0 을 몇 초 붙잡습니다
+  int ok = c.connect(wsHost.c_str(), wsPort, 10000);
+  enableCore0WDT();
+  if (!ok) {
+    static char why[80]; char e[56] = "";
+    int code = c.lastError(e, sizeof(e));
+    snprintf(why, sizeof(why), "연결 실패 (%d %s)", code, e);
+    return why;
+  }
+  uint8_t rnd[16], k64[32]; size_t kn = 0;
+  esp_fill_random(rnd, sizeof(rnd));
+  mbedtls_base64_encode(k64, sizeof(k64), &kn, rnd, sizeof(rnd));
+  int n = snprintf((char *)wsBuf, WS_BLOCK, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kinder-mic\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                   "Sec-WebSocket-Key: %.*s\r\nX-Node-Key: %s\r\n\r\n",
+                   wsPath.c_str(), wsHost.c_str(), (int)kn, k64, cfgWsKey.c_str());
+  if (n >= (int)WS_BLOCK || !wsWrite(c, wsBuf, n)) return "요청 실패";
+  size_t got = 0;
+  while (got < 2 * WS_BLOCK) {
+    if (millis() - t0 > 30000) return "응답 없음";
+    if (c.available() <= 0) { if (!c.connected()) return "응답 전에 끊김"; vTaskDelay(1); continue; }
+    if (c.read(wsBuf + got, 1) == 1) got++;
+    if (got >= 4 && !memcmp(wsBuf + got - 4, "\r\n\r\n", 4)) break;
+  }
+  if (got < 12 || memcmp(wsBuf + 9, "101", 3)) {
+    static char why[40];
+    snprintf(why, sizeof(why), "서버가 거절 (%.3s)", got >= 12 ? (char *)wsBuf + 9 : "?");
+    return why;
+  }
+  xQueueReset(wsQ);
+  wsNote("[WS] 붙었습니다 — %s (%lums, 여유 힙 %lu)", wsHost.c_str(),
+         (unsigned long)(millis() - t0), (unsigned long)esp_get_free_heap_size());
+  wsUp = true;
+
+  uint8_t rx[136]; size_t have = 0;
+  uint32_t heard = millis(), pinged = millis(), rested = millis();
+  const char *why;
+  for (;;) {
+    size_t len = 0; uint32_t first = 0;
+    uint8_t *body = wsBuf + 8;
+    while (len + WS_BLOCK <= WS_BATCH * WS_BLOCK) {
+      uint32_t age = len ? millis() - first : 0;
+      TickType_t wait = len ? (age < WS_WAIT_MS ? pdMS_TO_TICKS(WS_WAIT_MS - age) : 0) : pdMS_TO_TICKS(20);
+      WsItem it;
+      if (xQueueReceive(wsQ, &it, wait) != pdTRUE) { rested = millis(); break; }
+      if (!len) first = millis();
+      memcpy(body + len, &it.h, sizeof(Header));
+      if (it.slot < 0) { len += sizeof(Header); continue; }
+      const PreMeta &m = preMeta[it.slot];
+      if (m.gen == it.gen) memcpy(body + len + sizeof(Header), preBuf + (size_t)it.slot * FRAME * 4, BLOCK_BYTES);
+      __sync_synchronize();
+      if (m.gen != it.gen) { wsLost++; continue; }       // 꺼내기 전이나 도중에 덮어써짐
+      len += WS_BLOCK;
+      wsSent++;
+    }
+    if (len && !wsFrame(c, 2, wsBuf, len)) return "보내다 끊김";
+    if ((why = wsPoll(c, rx, have, heard))) return why;
+    // 서버나 중간의 Cloudflare 가 반드시 답하므로 살아 있는지 알 수 있습니다
+    if (millis() - pinged > WS_PING_MS) {
+      pinged = millis();
+      if (!wsFrame(c, 9, wsBuf, 0)) return "보내다 끊김";
+    }
+    if (millis() - heard > WS_DEAD_MS) return "답이 없음";
+    if (millis() - rested > 200) { vTaskDelay(1); rested = millis(); }   // 밀렸을 때도 코어 0 을 잠깐 놓습니다
+  }
+}
+
+static void wsTask(void *) {
+  uint32_t pause = 2000;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+    uint32_t t0 = millis();
+    {
+      WiFiClientSecure c;
+      const char *why = wsSession(c);
+      wsUp = false;
+      c.stop();
+      if (millis() - t0 > 60000) pause = 2000;
+      wsNote("[WS] %s — %lu초 뒤 다시 붙습니다. 그동안 UDP 로 보냅니다", why, (unsigned long)(pause / 1000));
+    }
+    vTaskDelay(pdMS_TO_TICKS(pause));
+    pause = min(pause * 2, (uint32_t)60000);
+  }
+}
+
+// setup() 첫머리: 이번에 WebSocket 으로 갈지 정합니다. 프리롤 크기가 여기에 달렸습니다.
+static void wsDecide() {
+  esp_reset_reason_t r = esp_reset_reason();
+  bool bad = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+  if (wsCrashMark != 0x57534F4B || !bad) { wsCrashMark = 0x57534F4B; wsCrash = 0; }
+  else wsCrash++;
+  wsOn = cfgViaWs && wsParse(cfgWsUrl) && cfgWsKey.length();
+  if (cfgViaWs && !wsOn) Serial.println("[WS] WSURL 과 WSKEY 가 필요합니다 — UDP 로 보냅니다");
+  if (wsOn && wsCrash >= 3) {
+    wsOn = false;
+    Serial.println("[WS] 비정상 재부팅이 3번 이어져 이번에는 UDP 로 보냅니다. 다시 하려면 VIA WS");
+  }
+}
+
+static void wsBegin() {             // setup() 끝
+  if (!wsOn) return;
+  wsBuf   = (uint8_t *)malloc(8 + WS_BATCH * WS_BLOCK);
+  wsQ     = xQueueCreate(64, sizeof(WsItem));
+  wsCmdQ  = xQueueCreate(4, 64);
+  wsNoteQ = xQueueCreate(4, 112);
+  if (!preBuf || !wsBuf || !wsQ || !wsCmdQ || !wsNoteQ ||
+      xTaskCreatePinnedToCore(wsTask, "ws", 8192, NULL, 2, &wsHandle, 0) != pdPASS) {
+    wsOn = false;
+    Serial.println("[WS] 메모리가 모자라 UDP 로 보냅니다");
+    return;
+  }
+  Serial.printf("[WS] %s 로 연결합니다\r\n", wsHost.c_str());
+}
+
+static void wsLoop() {              // loop() 에서
+  if (!wsOn) return;
+  char m[112];
+  while (xQueueReceive(wsNoteQ, m, 0) == pdTRUE) { Serial.print(m); Serial.print("\r\n"); }
+  if (wsUp && millis() > 120000) wsCrash = 0;      // 잘 돌고 있으니 다시 셉니다
+  static uint32_t next = 0;
+  if (wsUp && (int32_t)(millis() - next) >= 0) {
+    next = millis() + 20000;
+    Serial.printf("[WS] 보냄 %lu블록 · 버림 %lu · 쓰기 최대 %lums · 여유 힙 %lu (최저 %lu) · 남은 스택 %u\r\n",
+                  (unsigned long)wsSent, (unsigned long)wsLost, (unsigned long)wsMaxMs,
+                  (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
+                  (unsigned)uxTaskGetStackHighWaterMark(wsHandle));
+    wsSent = wsLost = wsMaxMs = 0;
+  }
+}
+
 /* ── UDP 전송 + 실측 ────────────────────────────────────────────────
  * 100% 연속 전송(384 KB/s)에서 ESP32 가 병목인지 아닌지는 **재 봐야** 압니다.
  * 추측으로 두지 않기 위해 여기서 세 가지를 잡습니다:
@@ -846,6 +1218,9 @@ uint32_t txOk = 0, txFail = 0, txMaxUs = 0, txNext = 0, txFailNext = 0;
 uint64_t txSumUs = 0;
 
 static void txSend(size_t len) {
+  // VIA WS 로 다시 붙는 몇 초 동안은 TLS 와 힙을 나눠 씁니다. Wi-Fi 전송 버퍼는 밀리면
+  // 남은 힙을 다 쓸 때까지 늘어나므로, 여유가 적으면 이 패킷을 포기합니다.
+  if (wsOn && esp_get_free_heap_size() < 16000) { txFail++; return; }
   uint32_t t0 = micros();
   udp.beginPacket(cfgServer.c_str(), SERVER_PORT);
   udp.write(packet, len);
@@ -900,7 +1275,14 @@ static void txReport() {
 // 가리기 위한 것입니다.
 #define CLAP_MAXLAG  200
 #define CLAP_BLOCKS  8                                  // 8블록 = 1024샘플 = 21.3ms
-static int16_t clapBuf[CLAP_BLOCKS * FRAME * 4];        // 8KB
+static int16_t *clapBuf = NULL;   // 8KB. 잴 때만 잡습니다 — 늘 잡아 두면 VIA WS 로 다시 붙을 때
+                                  // 힙이 1.8KB 까지 내려갔습니다(실측)
+static bool clapMem(bool on) {
+  if (on && !clapBuf) clapBuf = (int16_t *)malloc(CLAP_BLOCKS * FRAME * 4 * sizeof(int16_t));
+  if (!on) { free(clapBuf); clapBuf = NULL; }
+  if (on && !clapBuf) Serial.println("[메모리] 8KB 를 못 잡아 이번 측정은 건너뜁니다");
+  return on == (clapBuf != NULL);
+}
 bool     clapArm  = false;
 int      clapWait = -1;                                 // -1 = 대기 안 함
 double   clapBase = 0;                                  // rmsFull 의 느린 평균
@@ -1106,6 +1488,7 @@ static void sendSlot(int slot, bool gate) {
   h.flags = (gate ? 1 : 0) | (quiet ? 2 : 0) | (alignOK ? 4 : 0);
   h.gainShift = (uint8_t)gainShift;   // GAIN 명령이 10~16 으로 묶어 둡니다
 
+  if (wsUp) { wsPut(&h, slot); return; }
   memcpy(packet, &h, sizeof(h));
   memcpy(packet + sizeof(h), preBuf + (size_t)slot * FRAME * 4, BLOCK_BYTES);
   txSend(sizeof(h) + BLOCK_BYTES);
@@ -1125,6 +1508,7 @@ static void sendRms(uint32_t t_us, uint16_t rmsBand, uint16_t rmsFull, bool gate
   h.flags = (gate ? 1 : 0) | (quiet ? 2 : 0) | (alignOK ? 4 : 0);
   h.gainShift = (uint8_t)gainShift;   // GAIN 명령이 10~16 으로 묶어 둡니다
 
+  if (wsUp) { wsPut(&h, -1); return; }
   memcpy(packet, &h, sizeof(h));
   txSend(sizeof(h));
 }
@@ -1310,6 +1694,93 @@ void reportChannels() {
 // Wi-Fi 가 안 붙어도 30초 뒤에는 포기하고 넘어갑니다.
 // 예전에는 붙을 때까지 무한히 기다려서, SSID 가 틀리면 아래 정렬 보고를
 // 시리얼에서 아예 볼 수 없었습니다. 보고를 보는 게 이 펌웨어의 목적 중 하나입니다.
+/* ── 무선 펌웨어 올리기 (OTA) ──────────────────────────────────────────
+ * 넣은 이유 두 가지입니다.
+ *   ① COM3 를 놓지 않아도 됩니다. 콘솔이 켜져 있으면 USB 업로드가 막히고,
+ *      업로드하려고 콘솔을 죽이면 새 펌웨어가 부팅하는 장면을 놓칩니다.
+ *      이 작업 중에 PermissionError 13 으로 실제로 두 번 당했습니다.
+ *   ② 어레이를 로봇 안에 붙이고 나면 USB 꽂기가 번거로워집니다.
+ *
+ * 파티션은 손대지 않았습니다. 기본 default.csv 가 이미 app0 / app1 두 칸
+ * (각 0x140000 = 1,310,720 바이트) 을 갖고 있어 그대로 씁니다.
+ * 파티션을 바꾸면 NVS 가 밀려서 저장해 둔 Wi-Fi 가 날아갑니다.
+ *
+ * OTA_PASS 는 **비밀이 아닙니다.** 같은 망의 누군가가 실수로 이 노드를 다시
+ * 플래시하는 것을 막는 용도라 소스에 적어 둡니다. 모르는 사람이 많은 망
+ * (학교망 등) 에 붙일 거면 바꾸세요.
+ *
+ * USB 길은 그대로 둡니다 — Wi-Fi 가 망가진 이미지를 올리면 OTA 를 스스로
+ * 잃어버리는데, 그때 돌아갈 곳이 COM3 입니다.
+ */
+#define OTA_HOST "kinder-mic"
+// ⚠️ 공개 저장소라 실제 값을 적지 않습니다. 플래시 전에 자기 값으로 바꾸세요.
+//    비워 두면 같은 망의 누구나 인증 없이 이 노드를 다시 플래시할 수 있습니다.
+#define OTA_PASS "changeme"
+
+static bool otaReady = false;
+
+static void otaStart() {
+  if (otaReady) return;                   // begin() 을 두 번 부르지 않습니다
+  ArduinoOTA.setHostname(OTA_HOST);
+  ArduinoOTA.setPassword(OTA_PASS);
+
+  ArduinoOTA.onStart([]() {
+    // I2S 를 먼저 멈춥니다. 플래시를 쓰는 동안 DMA 가 계속 돌면 RX 큐가
+    // 넘치는데, 넘침 처리는 재정렬을 부릅니다 — 곧 재부팅할 참이라 의미가
+    // 없을 뿐 아니라 쓰기 도중에 인터럽트를 더 태우는 셈입니다.
+    i2s_stop(I2S_NUM_0);
+    i2s_stop(I2S_NUM_1);
+    Serial.println("\r\n[OTA] 새 펌웨어를 받습니다 — I2S 를 멈췄습니다");
+  });
+
+  ArduinoOTA.onProgress([](unsigned int cur, unsigned int total) {
+    static int lastTen = -1;
+    int pct = total ? (int)(((uint64_t)cur * 100) / total) : 0;
+    if (pct / 10 != lastTen) {            // 10% 마다 한 줄만
+      lastTen = pct / 10;
+      Serial.printf("[OTA] %d%%  (%u / %u 바이트)\r\n", pct, cur, total);
+    }
+  });
+
+  ArduinoOTA.onEnd([]() {
+    Serial.println("[OTA] 다 받았습니다 — 재부팅합니다");
+  });
+
+  ArduinoOTA.onError([](ota_error_t e) {
+    // 실패해도 **지금 돌고 있는 펌웨어는 멀쩡합니다.** 쓰다 만 것은 다른 칸이고,
+    // otadata 는 다 받고 검증까지 끝나야 바뀝니다.
+    const char *why = "알 수 없음";
+    switch (e) {
+      case OTA_AUTH_ERROR:    why = "비밀번호가 틀렸습니다";                break;
+      case OTA_BEGIN_ERROR:   why = "시작 실패 — 이미지가 칸보다 큽니까?";  break;
+      case OTA_CONNECT_ERROR: why = "연결하지 못했습니다";                  break;
+      case OTA_RECEIVE_ERROR: why = "받는 중에 끊겼습니다";                 break;
+      case OTA_END_ERROR:     why = "마무리에서 실패했습니다";              break;
+    }
+    Serial.printf("[OTA] 실패: %s — 지금 펌웨어는 그대로입니다\r\n", why);
+
+    // **I2S 를 반드시 되살립니다.**
+    // 라이브러리 순서가 이렇습니다 (2.0.17 ArduinoOTA.cpp 250~274행):
+    //     Update.begin() -> _start_callback() -> client.connect()
+    // 즉 onStart 는 TCP 역접속보다 **먼저** 불립니다. 접속이 실패하면 위의
+    // onStart 가 멈춰 둔 두 버스가 멈춘 채로 남고, 노드는 ping 에는 답하면서
+    // 소리를 하나도 안 보냅니다. 실제로 그렇게 됐습니다 — /data 가
+    // node:null, pkt:0 이었습니다. 재부팅 전까지 스스로 못 돌아옵니다.
+    alignOK = alignBuses(false);
+    Serial.println(alignOK ? "[OTA] I2S 를 다시 정렬했습니다 — 전송을 재개합니다"
+                           : "[OTA] ⚠️ I2S 재정렬 실패 — 재부팅하세요");
+  });
+
+  ArduinoOTA.begin();
+  otaReady = true;
+#if USE_SOFTAP
+  String ip = WiFi.softAPIP().toString();
+#else
+  String ip = WiFi.localIP().toString();
+#endif
+  Serial.printf("[OTA] 준비됐습니다 — %s\r\n", ip.c_str());   // 비번은 찍지 않습니다
+}
+
 bool connectWiFi() {
 #if USE_SOFTAP
   // ── ESP32 가 직접 AP (벤치 점검용) ──
@@ -1358,8 +1829,10 @@ void setup() {
   Serial.printf("\r\n[KinderMicArray] 노드 %d · 4채널 · %dHz\r\n", NODE_ID, SR);
   cfgLoad();                 // NVS 에 저장된 SSID·비번·보낼곳이 있으면 그걸 씁니다
   cfgPrint();
+  wsDecide();
   bool wifiOK = connectWiFi();
   udp.begin(LOCAL_PORT);
+  if (wifiOK) otaStart();          // Wi-Fi 가 없으면 아래 감시가 붙는 즉시 켭니다
 
   // 순서가 중요합니다 —
   //   설치(자동으로 start 됨) → 클럭 배선 → 멈추고 → 같은 프레임에서 다시 출발
@@ -1374,7 +1847,8 @@ void setup() {
   // 채널별 진단을 찍고 **다시 정렬합니다.**
   // 읽기·출력을 하는 동안 DMA 큐가 쌓이므로, 그대로 loop() 로 들어가면
   // 넘침이 나서 어차피 재정렬됩니다. 여기서 깨끗하게 맞춰 두는 게 낫습니다.
-  reportChannels();
+  if (clapMem(true)) { reportChannels(); clapMem(false); }
+  wsBegin();
   alignOK = alignBuses(false);
 
   Serial.println(alignOK ? "준비 완료 (AUTO · 4채널 정렬됨)"
@@ -1388,6 +1862,7 @@ void setup() {
   if (prerollMs) Serial.printf("※ 프리롤 %dms — 울음 onset 부터 보냅니다\r\n", prerollMs);
   else           Serial.println("※ 프리롤 없음 — onset 을 놓칩니다 (위 [프리롤] 메시지 확인)");
   if (!wifiOK) Serial.println("※ Wi-Fi 가 없어 UDP 전송은 되지 않습니다");
+  if (otaReady) Serial.println("※ OTA 로 올릴 수 있습니다 — USB 를 빼도 됩니다 (실패하면 COM3 로 돌아오세요)");
 }
 
 /* 명령은 **두 경로**로 받습니다 — UDP(5006) 와 **시리얼**.
@@ -1398,7 +1873,7 @@ void setup() {
  * 시리얼은 USB 선만 꽂혀 있으면 되니 벤치 작업에는 이게 맞습니다.
  */
 void checkCommand() {
-  char b[64] = {0};
+  char b[192] = {0};               // WSURL 의 긴 주소까지 들어가게
   bool got = false;
 
   // 1) 시리얼 한 줄
@@ -1416,17 +1891,34 @@ void checkCommand() {
     }
   }
 
-  // 2) UDP 한 줄
+  // 2) WebSocket 으로 온 명령 (허용한 것만 큐에 들어옵니다)
+  if (!got && wsCmdQ && xQueueReceive(wsCmdQ, b, 0) == pdTRUE) got = true;
+
+  // 3) UDP 한 줄
   IPAddress from;
+  uint16_t  fromPort = 0;
   if (!got) {
     int sz = udp.parsePacket();
     if (sz <= 0) return;
     from = udp.remoteIP();          // read() 전에 받아야 합니다
+    fromPort = udp.remotePort();
     if (udp.read(b, sizeof(b) - 1) <= 0) return;
   }
 
   String c = String(b); c.trim(); c.toUpperCase();
   if (c.length() == 0) return;
+  if (c.startsWith("LOG")) {
+    if (!fromPort) return;          // 시리얼로 왔으면 이미 화면에 다 나오고 있습니다
+    static uint8_t chunk[LOG_CHUNK];
+    uint32_t at = strtoul(c.c_str() + 3, NULL, 10);
+    size_t   n  = logTee.copy(at, chunk, sizeof(chunk));
+    udp.beginPacket(from, fromPort);
+    udp.printf("KALOG %08lx %lu %lu %lu\n", (unsigned long)logTee.bootId,
+               (unsigned long)at, (unsigned long)logTee.total, (unsigned long)millis());
+    udp.write(chunk, n);
+    udp.endPacket();
+    return;                         // 여기서 찍으면 물을 때마다 로그가 늘어납니다
+  }
   if      (c.startsWith("AUTO"))   { mode = M_AUTO;   Serial.println("AUTO"); }
   else if (c.startsWith("STREAM")) { mode = M_STREAM; Serial.println("STREAM"); }
   else if (c.startsWith("OFF"))    { mode = M_OFF;    Serial.println("OFF"); }
@@ -1457,6 +1949,52 @@ void checkCommand() {
       if ((int32_t)(millis() - srvSaveNext) >= 0) {
         srvSaveNext = millis() + 60000;
         cfgSaveServer(ip);                    // NVS 는 가끔
+      }
+    }
+  }
+  else if (c.startsWith("TCPTEST")) {
+    /* TCPTEST [ip] [port] — 노드에서 노트북으로 TCP 를 열어 봅니다.
+     *
+     * 넣은 이유: OTA 가 OTA_CONNECT_ERROR 로 죽는데, 그게 노드 탓인지
+     * 노트북이 인바운드를 막는 탓인지 가를 방법이 없었습니다. 노트북 쪽에서는
+     * 접속이 안 왔다는 것밖에 못 보고, 방화벽 규칙은 관리자 권한이 있어야
+     * 읽힙니다. 노드가 직접 찔러 보면 한 번에 갈립니다.
+     *
+     * 포트를 바꿔 가며 쏘면 "포트별 차단" 인지 "프로그램별 차단" 인지도
+     * 구분됩니다 — 같은 포트에 어떤 프로그램을 올려 두느냐만 바꾸면 되니까요.
+     *
+     * 주의: connect() 는 최대 몇 초 막힙니다. 그동안 DMA 가 쌓여서 RX 큐가
+     * 넘치는데, loop() 의 넘침 감시가 알아서 재정렬하니 그냥 두면 됩니다.
+     * 인자를 비우면 지금 저장된 보낼곳과 48266 을 씁니다.
+     */
+    String a = c.substring(7); a.trim();
+    String ipStr = cfgServer;
+    int    port  = 48266;
+    int sp = a.indexOf(' ');
+    if (a.length()) {
+      if (sp > 0) { ipStr = a.substring(0, sp); port = a.substring(sp + 1).toInt(); }
+      else        { ipStr = a; }
+    }
+    IPAddress ip;
+    if (!ip.fromString(ipStr)) {
+      Serial.printf("[진단] 주소를 못 읽었습니다: \"%s\" — TCPTEST <ip> <port>\r\n", ipStr.c_str());
+    } else if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[진단] Wi-Fi 가 안 붙어 있어 시험할 수 없습니다");
+    } else {
+      WiFiClient t;
+      Serial.printf("[진단] %s:%d 로 TCP 접속을 시도합니다...\r\n", ipStr.c_str(), port);
+      uint32_t t0 = millis();
+      bool ok = t.connect(ip, (uint16_t)port);
+      uint32_t ms = millis() - t0;
+      if (ok) {
+        // 뭔가 보내 봐야 상대가 실제로 받는지까지 확인됩니다.
+        t.print("KinderMicArray TCPTEST\r\n");
+        Serial.printf("[진단] ✅ 열렸습니다 (%lums) — 노트북이 이 포트의 인바운드를 받습니다\r\n",
+                      (unsigned long)ms);
+        t.stop();
+      } else {
+        Serial.printf("[진단] ❌ 실패했습니다 (%lums) — 노트북까지 TCP 가 닿지 않습니다\r\n",
+                      (unsigned long)ms);
       }
     }
   }
@@ -1528,9 +2066,9 @@ void checkCommand() {
     rest.trim();
     String ss, pw;
     // 따옴표로 감싼 SSID 를 지원합니다 (공백이 있어도 됩니다).
-    // 사용자가 WIFI "U+Net9203" pass 처럼 치는 건 자연스럽습니다 — 시리얼이
+    // 사용자가 WIFI "My Router" pass 처럼 치는 건 자연스럽습니다 — 시리얼이
     // SSID 를 따옴표로 보여주니까요. 전에는 따옴표를 글자 그대로 저장해서
-    // ""U+Net9203"" 라는 없는 네트워크를 찾다가 계속 실패했습니다.
+    // ""My Router"" 라는 없는 네트워크를 찾다가 계속 실패했습니다.
     if (rest.length() > 0 && (rest[0] == '"' || rest[0] == '\'')) {
       char q = rest[0];
       int close = rest.indexOf(q, 1);
@@ -1560,6 +2098,30 @@ void checkCommand() {
 #endif
     }
   }
+  else if (c.startsWith("WSURL ")) {
+    String u = String(b).substring(6); u.trim();
+    if (!u.startsWith("wss://") || u.length() > 150) {
+      Serial.println("[설정] 형식: WSURL wss://주소/경로");
+    } else {
+      cfgWsUrl = u; cfgSaveStr("wsurl", u);
+      Serial.printf("[설정] WSURL 을 %s 로 저장했습니다 — 다음 VIA WS 부터 씁니다\r\n", u.c_str());
+    }
+  }
+  else if (c.startsWith("WSKEY ")) {
+    String k = String(b).substring(6); k.trim();
+    if (k.length() < 32 || k.length() > 100) {
+      Serial.println("[설정] WSKEY 는 32~100자입니다");
+    } else {
+      cfgWsKey = k; cfgSaveStr("wskey", k);
+      Serial.printf("[설정] WSKEY %d자를 저장했습니다\r\n", k.length());   // 값은 찍지 않습니다
+    }
+  }
+  else if (c == "VIA WS" || c == "VIA UDP") {
+    cfgSaveStr("via", c.substring(4));
+    Serial.printf("[설정] 보내는 길을 %s 로 저장했습니다 — 재부팅합니다\r\n", c.c_str() + 4);
+    delay(1500);                      // 무선 로그가 이 줄까지 가져갈 시간
+    ESP.restart();
+  }
   else if (c.startsWith("SERVER ")) {
     String raw = String(b); raw.trim();
     int s1 = raw.indexOf(' ');
@@ -1567,7 +2129,7 @@ void checkCommand() {
     if (ip.length() >= 2 && (ip[0] == '"' || ip[0] == '\'') && ip[ip.length()-1] == ip[0])
       ip = ip.substring(1, ip.length() - 1);
     if (ip.length() < 7) {
-      Serial.println("[설정] 형식: SERVER <ip>   예) SERVER 192.168.219.102");
+      Serial.println("[설정] 형식: SERVER <ip>   예) SERVER 192.168.0.10");
     } else {
       cfgSaveServer(ip);
       Serial.print("[설정] 보낼 곳을 ");
@@ -1607,7 +2169,7 @@ void checkCommand() {
     // +9/+0.94 와 +170/+0.36 사이를 오갔습니다). 반면 이 진단은 네 번의 부팅에서
     // 같은 값을 냈습니다. 그래서 INV 효과는 **이것으로** 판정합니다.
     Serial.println("[진단] 다시 재는 중…");
-    reportChannels();
+    if (clapMem(true)) { reportChannels(); clapMem(false); }
     alignOK = alignBuses(false);
   }
   else if (c.startsWith("INV")) {
@@ -1671,6 +2233,10 @@ uint32_t burstUntil = 0;
 
 void loop() {
   checkCommand();
+  // 루프가 블록마다(2.67ms) 도니 이것만으로 충분합니다. 평소엔 UDP 소켓을
+  // 한 번 들여다보고 끝이라 비용이 없습니다.
+  if (otaReady) ArduinoOTA.handle();
+  wsLoop();
 
   size_t gotA = 0, gotB = 0;
   i2s_read(I2S_NUM_0, rawA, BUS_BYTES, &gotA, portMAX_DELAY);
@@ -1708,7 +2274,10 @@ void loop() {
     bool up = (WiFi.status() == WL_CONNECTED);
     if (up != wifiWas) {
       wifiWas = up;
-      if (up) Serial.printf("[WiFi] 다시 붙었습니다 — %s\r\n", WiFi.localIP().toString().c_str());
+      if (up) {
+        Serial.printf("[WiFi] 다시 붙었습니다 — %s\r\n", WiFi.localIP().toString().c_str());
+        otaStart();   // setup 때 Wi-Fi 가 없었다면 여기서 OTA 가 켜집니다
+      }
       else    Serial.println("[WiFi] 끊겼습니다 — 10초마다 다시 시도합니다");
     }
     if (!up && (int32_t)(millis() - wifiNext) >= 0) {
@@ -1831,6 +2400,9 @@ void loop() {
   //   DMA 는 버퍼 8개(약 21ms)의 여유가 있어 이 정도로는 넘치지 않습니다.
   //   (계산값입니다 — 실물에서 재지 못했습니다.)
   if (preBuf) {
+    static uint32_t gen = 0;
+    preMeta[preHead].gen = ++gen;     // **덮어쓰기 전에** 바꿔야 wsTask 가 알아챕니다
+    __sync_synchronize();
     memcpy(preBuf + (size_t)preHead * FRAME * 4, ch4, BLOCK_BYTES);
     preMeta[preHead].t_us    = tCapture;
     preMeta[preHead].rmsBand = rmsBand;
@@ -1853,6 +2425,7 @@ void loop() {
       clapWait--;
     } else if (clapWait == 0) {
       clapWait = -1; clapArm = false;
+      if (!clapMem(true)) return;
       // 링에서 최근 CLAP_BLOCKS 블록을 꺼냅니다 (preHead 는 방금 쓴 블록 다음)
       for (int b = 0; b < CLAP_BLOCKS; b++) {
         int slot = (preHead - CLAP_BLOCKS + b + preSlots) % preSlots;
@@ -1860,6 +2433,7 @@ void loop() {
                preBuf + (size_t)slot * FRAME * 4, BLOCK_BYTES);
       }
       clapReport();
+      clapMem(false);
       // 재는 동안·찍는 동안 DMA 가 쌓였으니 깨끗하게 다시 맞춥니다
       alignOK = alignBuses(false);
       return;
